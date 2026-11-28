@@ -1,7 +1,8 @@
 use crate::overlay::InboundOverlayPacket;
 use crate::wire::{read_framed, write_framed, LinkKind, NodeId};
 use anyhow::{anyhow, bail, Result};
-use emissary_core::{Config as EmissaryConfig, Ntcp2Config, Router, SamConfig, Ssu2Config};
+use emissary_core::router::Router;
+use emissary_core::{Config as EmissaryConfig, Ntcp2Config, SamConfig, Ssu2Config};
 use emissary_util::runtime::tokio::Runtime as EmissaryRuntime;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
@@ -193,29 +194,46 @@ impl I2pOverlay {
 
 /// Boots an embedded pure-Rust `emissary-core` I2P router with NTCP2 + SSU2 + loopback SAMv3.
 async fn spawn_embedded_emissary_router(storage_dir: &Path, sam_tcp_port: u16) -> Result<()> {
-    let storage = emissary_util::storage::Storage::new(Some(storage_dir.to_path_buf())).await?;
-    let routers = if storage.routers().is_empty() {
-        emissary_util::reseeder::Reseeder::reseed(None, false).await?
+    let storage =
+        emissary_util::storage::Storage::new::<EmissaryRuntime>(Some(storage_dir.to_path_buf()))
+            .await?;
+    let bundle = storage.load().await;
+    let routers = if bundle.routers.is_empty() {
+        emissary_util::reseeder::Reseeder::reseed::<EmissaryRuntime>(None, false)
+            .await?
+            .into_iter()
+            .map(|r| r.router_info)
+            .collect()
     } else {
-        storage.routers()
+        bundle.routers
     };
 
     let config = EmissaryConfig {
         ntcp2: Some(Ntcp2Config {
-            port: 0,
-            ipv4_host: None,
-            ipv6_host: None,
             ipv4: true,
+            ipv4_host: None,
             ipv6: false,
+            ipv6_host: None,
+            iv: bundle.ntcp2_iv,
+            key: bundle.ntcp2_key,
+            port: 0,
             publish: false,
-            ..Default::default()
+            ml_kem: None,
+            disable_pq: false,
         }),
         ssu2: Some(Ssu2Config {
-            port: 0,
+            disable_pq: false,
+            intro_key: bundle.ssu2_intro_key,
             ipv4: true,
+            ipv4_host: None,
+            ipv4_mtu: None,
             ipv6: false,
+            ipv6_host: None,
+            ipv6_mtu: None,
+            port: 0,
             publish: false,
-            ..Default::default()
+            static_key: bundle.ssu2_static_key,
+            ml_kem: None,
         }),
         samv3_config: Some(SamConfig {
             tcp_port: sam_tcp_port,
@@ -223,6 +241,10 @@ async fn spawn_embedded_emissary_router(storage_dir: &Path, sam_tcp_port: u16) -
             host: IpAddr::V4(Ipv4Addr::LOCALHOST).to_string(),
         }),
         routers,
+        profiles: bundle.profiles,
+        router_info: bundle.router_info,
+        signing_key: Some(bundle.signing_key),
+        static_key: Some(bundle.static_key),
         ..Default::default()
     };
 

@@ -53,7 +53,7 @@ jobs:
           tool: cargo-binstall
       - name: Generate FFI bindings
         run: |
-          cargo binstall -y "flutter_rust_bridge_codegen@${FRB_VERSION}"
+          cargo binstall -y "flutter_rust_bridge_codegen@${FRB_VERSION}" cargo-expand
           ./scripts/codegen.sh
       - uses: actions/upload-artifact@v4
         with:

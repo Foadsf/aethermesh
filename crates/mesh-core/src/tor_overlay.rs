@@ -13,7 +13,7 @@ use tor_hsservice::{handle_rend_requests, RunningOnionService};
 
 /// Embedded pure-Rust Tor v3 Onion Service & client powered by Arti (`arti-client` + `tor-hsservice`).
 pub struct TorOverlay {
-    client: TorClient<tor_rtcompat::PreferredRuntime>,
+    client: Arc<TorClient<tor_rtcompat::PreferredRuntime>>,
     _service: Arc<RunningOnionService>,
     onion_address: String,
     streams: RwLock<HashMap<NodeId, Arc<Mutex<DataStream>>>>,
@@ -65,7 +65,7 @@ impl TorOverlay {
             .ok_or_else(|| anyhow!("onion service disabled in config"))?;
 
         let onion_address = service
-            .onion_name()
+            .onion_address()
             .ok_or_else(|| anyhow!("failed to resolve v3 onion hostname"))?
             .to_string();
 

@@ -42,8 +42,12 @@ yosemite = { workspace = true, optional = true }
 # Optional clearnet WAN P2P (disabled in Private/AnonymousWan mode)
 iroh = { workspace = true, optional = true }
 
+# Vendor OpenSSL statically on Linux/Android when i2p (emissary-util -> reqwest native-tls) is enabled
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+openssl = { version = "0.10", features = ["vendored"], optional = true }
+
 [features]
 default = ["tor", "i2p"]
 tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-rtcompat", "dep:tor-cell"]
-i2p = ["dep:emissary-core", "dep:emissary-util", "dep:yosemite"]
+i2p = ["dep:emissary-core", "dep:emissary-util", "dep:yosemite", "dep:openssl"]
 wan-direct = ["dep:iroh"]

@@ -46,7 +46,7 @@ jobs:
           tool: cargo-binstall
 
       - name: Install pinned FRB codegen
-        run: cargo binstall -y "flutter_rust_bridge_codegen@${FRB_VERSION}"
+        run: cargo binstall -y "flutter_rust_bridge_codegen@${FRB_VERSION}" cargo-expand
 
       - name: Generate Rust <-> Dart bindings
         run: ./scripts/codegen.sh
