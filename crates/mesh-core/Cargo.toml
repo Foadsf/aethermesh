@@ -1,0 +1,49 @@
+[package]
+name = "mesh-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hardware-agnostic P2P mesh protocol core: wire framing, Noise XX, DTN flooding, QUIC, LAN discovery, Tor v3, and I2P."
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+if-addrs.workspace = true
+lru.workspace = true
+mdns-sd.workspace = true
+postcard.workspace = true
+quinn.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snow.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+# Optional embedded Tor v3 overlay (Arti)
+arti-client = { workspace = true, optional = true }
+tor-cell = { workspace = true, optional = true }
+tor-hsservice = { workspace = true, optional = true }
+tor-rtcompat = { workspace = true, optional = true }
+
+# Optional embedded I2P garlic overlay (Emissary + Yosemite)
+emissary-core = { workspace = true, optional = true }
+emissary-util = { workspace = true, optional = true }
+yosemite = { workspace = true, optional = true }
+
+# Optional clearnet WAN P2P (disabled in Private/AnonymousWan mode)
+iroh = { workspace = true, optional = true }
+
+[features]
+default = ["tor", "i2p"]
+tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-rtcompat", "dep:tor-cell"]
+i2p = ["dep:emissary-core", "dep:emissary-util", "dep:yosemite"]
+wan-direct = ["dep:iroh"]

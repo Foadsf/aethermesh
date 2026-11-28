@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  FLUTTER_VERSION: "3.44.0"
+  FRB_VERSION: "2.13.0"
+
+jobs:
+  codegen:
+    name: Generate FFI Bindings
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install flutter_rust_bridge_codegen
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install pinned FRB codegen
+        run: cargo binstall -y "flutter_rust_bridge_codegen@${FRB_VERSION}"
+
+      - name: Generate Rust <-> Dart bindings
+        run: ./scripts/codegen.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frb-generated
+          path: |
+            crates/mesh-ffi/src/frb_generated*.rs
+            app/lib/src/rust/
+          retention-days: 1
+
+  rust-verify:
+    name: Rust Lint & Tests
+    needs: codegen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - name: Install Linux radio build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit & mesh protocol simulator tests
+        run: cargo test --workspace
+
+  flutter-verify:
+    name: Flutter Analyze & Tests
+    needs: codegen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Fetch Dart dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Verify Dart formatting
+        working-directory: app
+        run: dart format --output=none --set-exit-if-changed lib/main.dart test
+
+      - name: Static analysis
+        working-directory: app
+        run: flutter analyze --fatal-infos
+
+      - name: Widget tests
+        working-directory: app
+        run: flutter test

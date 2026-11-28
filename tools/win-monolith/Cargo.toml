@@ -1,0 +1,12 @@
+[package]
+name = "win-monolith"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "100% FLOSS pure-Rust Windows single-file portable SFX launcher for AetherMesh."
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+zip.workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "mesh-transports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Desktop native radio adapters (Linux BlueZ + wpa_supplicant D-Bus, Windows WinRT Wi-Fi Direct)."
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+mesh-core = { path = "../mesh-core" }
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bluer = { version = "0.17.4", features = ["bluetoothd"] }
+futures.workspace = true
+zbus = "5"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Devices_WiFiDirect",
+    "Security_Credentials",
+    "Foundation",
+] }

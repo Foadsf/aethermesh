@@ -1,0 +1,5 @@
+rust_input: crate::api
+rust_root: crates/mesh-ffi/
+dart_output: app/lib/src/rust
+dart_entrypoint_class_name: RustLib
+stop_on_error: true

@@ -1,0 +1,27 @@
+[package]
+name = "mesh-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "flutter_rust_bridge v2 FFI layer bridging AetherMesh Rust core to Flutter."
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+flutter_rust_bridge.workspace = true
+mesh-core = { path = "../mesh-core", default-features = false }
+mesh-transports = { path = "../mesh-transports" }
+rand.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["tor", "i2p"]
+tor = ["mesh-core/tor"]
+i2p = ["mesh-core/i2p"]
+wan-direct = ["mesh-core/wan-direct"]

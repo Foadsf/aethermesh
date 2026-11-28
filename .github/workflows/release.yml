@@ -1,0 +1,548 @@
+name: Release Monolithic Binaries
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag_override:
+        description: "Optional version label for manual build (e.g. v0.1.0-rc1)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+  id-token: write       # Required for Sigstore OIDC signing
+  attestations: write   # Required for SLSA build provenance
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  FLUTTER_VERSION: "3.44.0"
+  FRB_VERSION: "2.13.0"
+  APPIMAGE_RUNTIME_TAG: "20251108"
+  BINARY_NAME: "aethermesh"
+
+jobs:
+  # ============================================================================
+  # 0. GENERATE MATCHING RUST <-> DART FFI BINDINGS ONCE FOR ALL PLATFORMS
+  # ============================================================================
+  codegen:
+    name: Generate FFI Bindings
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - name: Generate FFI bindings
+        run: |
+          cargo binstall -y "flutter_rust_bridge_codegen@${FRB_VERSION}"
+          ./scripts/codegen.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frb-generated
+          path: |
+            crates/mesh-ffi/src/frb_generated*.rs
+            app/lib/src/rust/
+          retention-days: 1
+
+  # ============================================================================
+  # 1. LINUX MONOLITHIC EXECUTABLES (x86_64 + ARM64, static FUSE3 AppImage)
+  # ============================================================================
+  linux-monolith:
+    name: Linux Monolith (${{ matrix.arch }})
+    needs: codegen
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            flutter_arch: x64
+            runtime_name: runtime-x86_64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            flutter_arch: arm64
+            runtime_name: runtime-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - name: Install Linux GTK3, BlueZ D-Bus, and SquashFS toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev libdbus-1-dev \
+            squashfs-tools patchelf curl xz-utils unzip
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (x86_64)
+        if: matrix.arch == 'x86_64'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Setup Flutter (native ARM64 bootstrap)
+        if: matrix.arch == 'aarch64'
+        run: |
+          set -euo pipefail
+          git clone https://github.com/flutter/flutter.git \
+            --branch "${FLUTTER_VERSION}" --depth 1 "$HOME/flutter"
+          echo "$HOME/flutter/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter/bin/flutter" precache --linux
+          "$HOME/flutter/bin/dart" --version | grep -qi "arm64"
+
+      - name: Bootstrap Linux Flutter runner
+        run: ./scripts/bootstrap-flutter-platforms.sh linux
+
+      - name: Build Rust FFI library
+        run: cargo build -p mesh-ffi --release
+
+      - name: Build Flutter Linux release bundle
+        working-directory: app
+        run: |
+          flutter config --enable-linux-desktop
+          flutter pub get
+          flutter build linux --release
+
+      - name: Assemble & fuse monolithic AppImage (FUSE3 / zstd)
+        run: |
+          set -euo pipefail
+          APPDIR="$RUNNER_TEMP/AetherMesh.AppDir"
+          OUT="dist/${BINARY_NAME}-linux-${{ matrix.arch }}.AppImage"
+          mkdir -p "$APPDIR/usr/bin" dist
+
+          BUNDLE="app/build/linux/${{ matrix.flutter_arch }}/release/bundle"
+          cp -r "$BUNDLE/"* "$APPDIR/usr/bin/"
+          mkdir -p "$APPDIR/usr/bin/lib"
+          cp target/release/libmesh_ffi.so "$APPDIR/usr/bin/lib/"
+
+          cat > "$APPDIR/${BINARY_NAME}.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=AetherMesh
+          Comment=Cross-Platform P2P BLE, Wi-Fi, LAN, Tor & I2P Mesh
+          Exec=${BINARY_NAME}
+          Icon=${BINARY_NAME}
+          Categories=Network;InstantMessaging;
+          Terminal=false
+          StartupWMClass=${BINARY_NAME}
+          EOF
+
+          cat > "$APPDIR/${BINARY_NAME}.svg" <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+            <rect width="128" height="128" rx="28" fill="#0B0F14"/>
+            <circle cx="64" cy="64" r="42" fill="none" stroke="#2DD4BF" stroke-width="4" opacity="0.35"/>
+            <circle cx="64" cy="64" r="26" fill="none" stroke="#2DD4BF" stroke-width="5" opacity="0.7"/>
+            <circle cx="64" cy="64" r="10" fill="#2DD4BF"/>
+          </svg>
+          EOF
+          ln -sf "${BINARY_NAME}.svg" "$APPDIR/.DirIcon"
+
+          cat > "$APPDIR/AppRun" <<EOF
+          #!/usr/bin/env bash
+          set -e
+          HERE="\$(dirname "\$(readlink -f "\$0")")"
+          export LD_LIBRARY_PATH="\$HERE/usr/bin/lib:\${LD_LIBRARY_PATH:-}"
+          export GDK_BACKEND="\${GDK_BACKEND:-wayland,x11}"
+          exec "\$HERE/usr/bin/${BINARY_NAME}" "\$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+
+          LD_LIBRARY_PATH="$APPDIR/usr/bin/lib" ldd "$APPDIR/usr/bin/${BINARY_NAME}"
+          LD_LIBRARY_PATH="$APPDIR/usr/bin/lib" ldd "$APPDIR/usr/bin/lib/libmesh_ffi.so"
+
+          RUNTIME="$RUNNER_TEMP/${{ matrix.runtime_name }}"
+          curl -fsSL \
+            "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_TAG}/${{ matrix.runtime_name }}" \
+            -o "$RUNTIME"
+
+          mksquashfs "$APPDIR" "$RUNNER_TEMP/payload.squashfs" \
+            -root-owned -noappend -comp zstd -Xcompression-level 12 -b 1M
+
+          cat "$RUNTIME" "$RUNNER_TEMP/payload.squashfs" > "$OUT"
+          chmod +x "$OUT"
+
+          "$OUT" --appimage-extract >/dev/null
+          test -x "squashfs-root/usr/bin/${BINARY_NAME}"
+          rm -rf squashfs-root
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  # ============================================================================
+  # 2. ANDROID APKs (Universal + Split arm64-v8a / armeabi-v7a / x86_64)
+  # ============================================================================
+  android-apk:
+    name: Android APKs
+    needs: codegen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Bootstrap Android Flutter runner
+        run: ./scripts/bootstrap-flutter-platforms.sh android
+
+      - name: Cross-compile Rust FFI for all Android ABIs
+        run: |
+          set -euo pipefail
+          mkdir -p app/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o app/android/app/src/main/jniLibs \
+            build -p mesh-ffi --release
+
+      - name: Configure optional release signing keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > app/android/app/release.jks
+          cat > app/android/key.properties <<EOF
+          storePassword=${{ secrets.ANDROID_STORE_PASS }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASS }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          storeFile=release.jks
+          EOF
+
+      - name: Build Universal & Per-ABI APKs
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+          flutter build apk --release --split-per-abi
+
+      - name: Collect APK artifacts
+        run: |
+          mkdir -p dist
+          OUT="app/build/app/outputs/flutter-apk"
+          cp "$OUT/app-release.apk"             "dist/${BINARY_NAME}-android-universal.apk"
+          cp "$OUT/app-arm64-v8a-release.apk"   "dist/${BINARY_NAME}-android-arm64-v8a.apk"
+          cp "$OUT/app-armeabi-v7a-release.apk" "dist/${BINARY_NAME}-android-armeabi-v7a.apk"
+          cp "$OUT/app-x86_64-release.apk"      "dist/${BINARY_NAME}-android-x86_64.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: dist/*.apk
+          if-no-files-found: error
+
+  # ============================================================================
+  # 3. WINDOWS MONOLITHIC PORTABLE .EXE + .ZIP (x86_64 + ARM64)
+  # ============================================================================
+  windows-monolith:
+    name: Windows Monolith (${{ matrix.arch }})
+    needs: codegen
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-2025
+            flutter_arch: x64
+            vc_arch: x64
+          - arch: arm64
+            runner: windows-11-arm
+            flutter_arch: arm64
+            vc_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup Flutter (x86_64)
+        if: matrix.arch == 'x86_64'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Setup Flutter (native ARM64 bootstrap)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone https://github.com/flutter/flutter.git --branch $env:FLUTTER_VERSION --depth 1 C:\flutter
+          "C:\flutter\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & C:\flutter\bin\flutter.bat precache --windows
+          $dartVer = (& C:\flutter\bin\dart.bat --version 2>&1 | Out-String)
+          Write-Host $dartVer
+          if ($dartVer -notmatch "arm64") { throw "Expected native ARM64 Dart SDK, got: $dartVer" }
+
+      - name: Bootstrap Windows Flutter runner
+        working-directory: app
+        shell: pwsh
+        run: |
+          flutter create --platforms=windows --org dev.aethermesh --project-name aethermesh --no-overwrite .
+          (Get-Content windows\CMakeLists.txt) -replace 'set\(BINARY_NAME "[^"]*"\)', 'set(BINARY_NAME "aethermesh")' | Set-Content windows\CMakeLists.txt
+
+      - name: Build Rust FFI DLL & pure-Rust portable SFX stub
+        shell: pwsh
+        run: |
+          cargo build -p mesh-ffi --release
+          cargo build -p win-monolith --release
+
+      - name: Build Flutter Windows release
+        working-directory: app
+        shell: pwsh
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+
+      - name: Bundle MSVC runtime DLLs & build single-file portable .exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $bundle = "app\build\windows\${{ matrix.flutter_arch }}\runner\Release"
+
+          Copy-Item "target\release\mesh_ffi.dll" "$bundle\" -Force
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -property installationPath
+            $crtDir = Get-ChildItem "$vsPath\VC\Redist\MSVC" -Directory |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "${{ matrix.vc_arch }}\Microsoft.VC*.CRT" } |
+              Get-Item -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($crtDir) {
+              Copy-Item "$($crtDir.FullName)\*.dll" "$bundle\" -Force
+            }
+          }
+
+          $zipOut = "dist\${env:BINARY_NAME}-windows-${{ matrix.arch }}-portable.zip"
+          Compress-Archive -Path "$bundle\*" -DestinationPath $zipOut -CompressionLevel Optimal -Force
+
+          $exeOut = "dist\${env:BINARY_NAME}-windows-${{ matrix.arch }}-portable.exe"
+          & "target\release\win-monolith.exe" --pack "target\release\win-monolith.exe" $zipOut $exeOut
+          Get-Item $exeOut, $zipOut
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+
+  # ============================================================================
+  # 4. macOS UNIVERSAL MONOLITH (.dmg containing arm64 + x86_64 .app)
+  # ============================================================================
+  macos-universal:
+    name: macOS Universal (.dmg)
+    needs: codegen
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Bootstrap macOS Flutter runner
+        run: ./scripts/bootstrap-flutter-platforms.sh macos
+
+      - name: Build universal libmesh_ffi.dylib (arm64 + x86_64)
+        run: |
+          set -euo pipefail
+          cargo build -p mesh-ffi --release --target aarch64-apple-darwin
+          cargo build -p mesh-ffi --release --target x86_64-apple-darwin
+          mkdir -p app/macos/Frameworks
+          lipo -create \
+            target/aarch64-apple-darwin/release/libmesh_ffi.dylib \
+            target/x86_64-apple-darwin/release/libmesh_ffi.dylib \
+            -output app/macos/Frameworks/libmesh_ffi.dylib
+          install_name_tool -id "@rpath/libmesh_ffi.dylib" app/macos/Frameworks/libmesh_ffi.dylib
+
+      - name: Build universal Flutter macOS app & package DMG
+        run: |
+          set -euo pipefail
+          cd app
+          flutter config --enable-macos-desktop
+          flutter pub get
+          flutter build macos --release
+          cd ..
+
+          APP_BUNDLE="$(find app/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n1)"
+          mkdir -p "$APP_BUNDLE/Contents/Frameworks"
+          cp app/macos/Frameworks/libmesh_ffi.dylib "$APP_BUNDLE/Contents/Frameworks/"
+          codesign --force --deep --sign - "$APP_BUNDLE"
+
+          STAGE="$RUNNER_TEMP/dmg-stage"
+          mkdir -p "$STAGE" dist
+          cp -R "$APP_BUNDLE" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "AetherMesh" \
+            -srcfolder "$STAGE" \
+            -ov -format UDZO \
+            "dist/${BINARY_NAME}-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  # ============================================================================
+  # 5. iOS SIDELOADABLE ARM64 IPA (Unsigned — no Apple paid cert needed in CI)
+  # ============================================================================
+  ios-ipa:
+    name: iOS ARM64 (.ipa)
+    needs: codegen
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frb-generated
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Bootstrap iOS Flutter runner
+        run: ./scripts/bootstrap-flutter-platforms.sh ios
+
+      - name: Build static libmesh_ffi.a for iOS arm64
+        run: |
+          cargo build -p mesh-ffi --release --target aarch64-apple-ios
+          mkdir -p app/ios/Frameworks
+          cp target/aarch64-apple-ios/release/libmesh_ffi.a app/ios/Frameworks/
+
+      - name: Build unsigned Flutter iOS bundle & pack IPA
+        run: |
+          set -euo pipefail
+          cd app
+          flutter pub get
+          flutter build ios --release --no-codesign
+          cd ..
+
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
+          cp -R app/build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qr "$GITHUB_WORKSPACE/dist/${BINARY_NAME}-ios-arm64-unsigned.ipa" Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+  # ============================================================================
+  # 6. CHECKSUMS, SLSA PROVENANCE ATTESTATIONS & GITHUB RELEASE
+  # ============================================================================
+  publish-release:
+    name: Attest & Publish Release
+    needs:
+      - linux-monolith
+      - android-apk
+      - windows-monolith
+      - macos-universal
+      - ios-ipa
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate SLSA Build Provenance Attestations (Sigstore)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-assets/*
+
+      - name: Upload consolidated bundle (for workflow_dispatch dry runs)
+        if: startsWith(github.ref, 'refs/tags/v') == false
+        uses: actions/upload-artifact@v4
+        with:
+          name: aethermesh-all-platforms-${{ inputs.tag_override }}
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*

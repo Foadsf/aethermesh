@@ -1,0 +1,51 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Build artifacts & monolith packaging
+/build/
+/dist/
+/squashfs-root/
+*.AppImage
+*.apk
+*.ipa
+*.dmg
+
+# Flutter & Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/.pub-cache/
+app/.pub/
+app/android/app/release.jks
+app/android/key.properties
+app/android/app/src/main/jniLibs/
+app/android/.gradle/
+app/android/local.properties
+app/ios/Frameworks/libmesh_ffi.a
+app/ios/Pods/
+app/macos/Frameworks/libmesh_ffi.dylib
+app/macos/Pods/
+app/linux/flutter/ephemeral/
+app/windows/flutter/ephemeral/
+
+# Generated FFI bindings (regenerated cleanly via scripts/codegen.sh)
+crates/mesh-ffi/src/frb_generated.rs
+crates/mesh-ffi/src/frb_generated.io.rs
+crates/mesh-ffi/src/frb_generated.web.rs
+app/lib/src/rust/
+
+# Local runtime state / secrets
+*.key
+identity.bin
+peers.json
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

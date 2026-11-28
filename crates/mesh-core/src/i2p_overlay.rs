@@ -1,0 +1,238 @@
+use crate::overlay::InboundOverlayPacket;
+use crate::wire::{read_framed, write_framed, LinkKind, NodeId};
+use anyhow::{anyhow, bail, Result};
+use emissary_core::{Config as EmissaryConfig, Ntcp2Config, Router, SamConfig, Ssu2Config};
+use emissary_util::runtime::tokio::Runtime as EmissaryRuntime;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, RwLock};
+use yosemite::{style::Stream as SamStreamStyle, DestinationKind, Session, SessionOptions};
+
+const DEFAULT_SAM_PORT: u16 = 7656;
+const EMBEDDED_SAM_PORT: u16 = 17656;
+
+/// Embedded I2P Garlic Overlay:
+/// 1. Attaches to an existing local SAMv3 bridge (`127.0.0.1:7656`) if present.
+/// 2. Otherwise boots an embedded pure-Rust `emissary-core` I2P router with NTCP2 + SSU2.
+pub struct I2pOverlay {
+    session: Mutex<Session<SamStreamStyle>>,
+    local_destination: String,
+    streams: RwLock<HashMap<NodeId, Arc<Mutex<yosemite::Stream>>>>,
+    inbound_tx: mpsc::Sender<InboundOverlayPacket>,
+}
+
+impl I2pOverlay {
+    pub async fn start(
+        data_dir: &Path,
+        inbound_tx: mpsc::Sender<InboundOverlayPacket>,
+    ) -> Result<Arc<Self>> {
+        let i2p_dir = data_dir.join("i2p");
+        std::fs::create_dir_all(&i2p_dir)?;
+
+        let sam_port = if TcpStream::connect(("127.0.0.1", DEFAULT_SAM_PORT)).is_ok() {
+            DEFAULT_SAM_PORT
+        } else {
+            spawn_embedded_emissary_router(&i2p_dir, EMBEDDED_SAM_PORT).await?;
+            for _ in 0..40 {
+                if TcpStream::connect(("127.0.0.1", EMBEDDED_SAM_PORT)).is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            EMBEDDED_SAM_PORT
+        };
+
+        // Load persistent I2P Destination private key if present; generate & persist otherwise.
+        let key_path = i2p_dir.join("dest.key");
+        let dest_kind = if key_path.exists() {
+            let saved = std::fs::read_to_string(&key_path)?;
+            DestinationKind::Persistent {
+                private_key: saved.trim().to_string(),
+            }
+        } else {
+            DestinationKind::Transient
+        };
+
+        let opts = SessionOptions {
+            samv3_tcp_port: sam_port,
+            destination: dest_kind,
+            publish: true,
+            ..Default::default()
+        };
+
+        let session = Session::<SamStreamStyle>::new(opts).await?;
+        let local_destination = session.destination().to_string();
+
+        let overlay = Arc::new(Self {
+            session: Mutex::new(session),
+            local_destination,
+            streams: RwLock::new(HashMap::new()),
+            inbound_tx: inbound_tx.clone(),
+        });
+
+        let accept_ref = overlay.clone();
+        tokio::spawn(async move {
+            loop {
+                let incoming = {
+                    let mut sess = accept_ref.session.lock().await;
+                    sess.accept().await
+                };
+                match incoming {
+                    Ok(mut stream) => {
+                        let tx = accept_ref.inbound_tx.clone();
+                        tokio::spawn(async move {
+                            while let Ok(frame) = read_framed(&mut stream).await {
+                                let _ = tx
+                                    .send(InboundOverlayPacket {
+                                        raw: frame,
+                                        kind: LinkKind::I2pGarlic,
+                                        peer_hint: None,
+                                    })
+                                    .await;
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(overlay)
+    }
+
+    pub fn local_destination(&self) -> &str {
+        &self.local_destination
+    }
+
+    pub async fn active_peer_count(&self) -> usize {
+        self.streams.read().await.len()
+    }
+
+    pub async fn ensure_connected(&self, peer: NodeId, remote_dest: &str) -> Result<()> {
+        if self.streams.read().await.contains_key(&peer) {
+            return Ok(());
+        }
+        let stream = {
+            let mut sess = self.session.lock().await;
+            sess.connect(remote_dest).await?
+        };
+        let shared = Arc::new(Mutex::new(stream));
+        self.streams.write().await.insert(peer, shared.clone());
+
+        let tx = self.inbound_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let frame = {
+                    let mut guard = shared.lock().await;
+                    read_framed(&mut *guard).await
+                };
+                match frame {
+                    Ok(raw) => {
+                        let _ = tx
+                            .send(InboundOverlayPacket {
+                                raw,
+                                kind: LinkKind::I2pGarlic,
+                                peer_hint: Some(peer),
+                            })
+                            .await;
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    pub async fn send_envelope(&self, peer: NodeId, raw: &[u8]) -> Result<()> {
+        let stream = self
+            .streams
+            .read()
+            .await
+            .get(&peer)
+            .cloned()
+            .ok_or_else(|| anyhow!("no active I2P stream for peer"))?;
+        let mut guard = stream.lock().await;
+        if write_framed(&mut *guard, raw).await.is_err() {
+            drop(guard);
+            self.streams.write().await.remove(&peer);
+            bail!("I2P stream closed");
+        }
+        Ok(())
+    }
+
+    pub async fn broadcast_envelope(&self, raw: &[u8], exclude: Option<NodeId>) {
+        let targets: Vec<(NodeId, Arc<Mutex<yosemite::Stream>>)> = self
+            .streams
+            .read()
+            .await
+            .iter()
+            .filter(|(id, _)| Some(**id) != exclude)
+            .map(|(id, s)| (*id, s.clone()))
+            .collect();
+
+        let mut dead = Vec::new();
+        for (id, stream) in targets {
+            let mut guard = stream.lock().await;
+            if write_framed(&mut *guard, raw).await.is_err() {
+                dead.push(id);
+            }
+        }
+        if !dead.is_empty() {
+            let mut map = self.streams.write().await;
+            for id in dead {
+                map.remove(&id);
+            }
+        }
+    }
+}
+
+/// Boots an embedded pure-Rust `emissary-core` I2P router with NTCP2 + SSU2 + loopback SAMv3.
+async fn spawn_embedded_emissary_router(storage_dir: &Path, sam_tcp_port: u16) -> Result<()> {
+    let storage = emissary_util::storage::Storage::new(Some(storage_dir.to_path_buf())).await?;
+    let routers = if storage.routers().is_empty() {
+        emissary_util::reseeder::Reseeder::reseed(None, false).await?
+    } else {
+        storage.routers()
+    };
+
+    let config = EmissaryConfig {
+        ntcp2: Some(Ntcp2Config {
+            port: 0,
+            ipv4_host: None,
+            ipv6_host: None,
+            ipv4: true,
+            ipv6: false,
+            publish: false,
+            ..Default::default()
+        }),
+        ssu2: Some(Ssu2Config {
+            port: 0,
+            ipv4: true,
+            ipv6: false,
+            publish: false,
+            ..Default::default()
+        }),
+        samv3_config: Some(SamConfig {
+            tcp_port: sam_tcp_port,
+            udp_port: sam_tcp_port + 1,
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST).to_string(),
+        }),
+        routers,
+        ..Default::default()
+    };
+
+    let (mut router, _events, _local_router_info) =
+        Router::<EmissaryRuntime>::new(config, None, Some(Arc::new(storage)))
+            .await
+            .map_err(|e| anyhow!("emissary router init failed: {e:?}"))?;
+
+    tokio::spawn(async move {
+        let _ = (&mut router).await;
+    });
+    Ok(())
+}

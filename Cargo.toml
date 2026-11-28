@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mesh-core",
+    "crates/mesh-transports",
+    "crates/mesh-ffi",
+    "tools/win-monolith",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Foadsf/aethermesh"
+homepage = "https://github.com/Foadsf/aethermesh"
+description = "Cross-platform, hardware-agnostic P2P mesh network over BLE, P2P Wi-Fi, LAN, Tor v3, and I2P."
+
+[workspace.dependencies]
+anyhow = "1.0"
+arti-client = { version = "0.48.0", default-features = false, features = [
+    "tokio",
+    "rustls",
+    "static-sqlite",
+    "compression",
+    "onion-service-client",
+    "onion-service-service",
+    "vanguards",
+    "bridge-client",
+] }
+async-trait = "0.1"
+blake3 = "1.5"
+bytes = "1.7"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "serde"] }
+emissary-core = "0.4.0"
+emissary-util = "0.4.0"
+flutter_rust_bridge = "=2.13.0"
+futures = "0.3"
+if-addrs = "0.15.0"
+iroh = "1.0"
+lru = "0.12"
+mdns-sd = "0.22.0"
+postcard = { version = "1.1", features = ["alloc"] }
+quinn = "0.11.12"
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+snow = "0.10.0"
+socket2 = { version = "0.6.5", features = ["all"] }
+tokio = { version = "1.40", features = ["full"] }
+tor-cell = "0.48.0"
+tor-hsservice = "0.48.0"
+tor-rtcompat = "0.48.0"
+tracing = "0.1"
+uuid = "1.11"
+yosemite = "0.7.0"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "z"

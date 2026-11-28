@@ -1,0 +1,23 @@
+name: aethermesh
+description: Cross-platform, hardware-agnostic P2P mesh network over BLE, P2P Wi-Fi, LAN, Tor v3, and I2P.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.6.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_rust_bridge: 2.13.0
+  path_provider: ^2.1.5
+  permission_handler: ^11.3.1
+  qr_flutter: ^4.1.0
+
+dev_dependencies:
+  flutter_lints: ^5.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

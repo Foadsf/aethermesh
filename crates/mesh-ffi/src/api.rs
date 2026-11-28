@@ -1,0 +1,808 @@
+use crate::frb_generated::StreamSink;
+use anyhow::{anyhow, bail, Result};
+use async_trait::async_trait;
+use mesh_core::engine::{MeshEngine, MeshEvent, PowerMode, PrivacyProfile, TransportBackend};
+use mesh_core::lan_discovery::LanDiscovery;
+use mesh_core::overlay::InboundOverlayPacket;
+use mesh_core::quic_plane::{InboundQuicPacket, QuicPlane};
+use mesh_core::storage::{load_or_create_identity, PeerBook, MAX_OVERLAY_PEERS};
+use mesh_core::wire::{
+    fragment_for_ble, hex_encode, LinkKind, MeshInvite, NodeId, OverlayEndpoints, RadioCaps,
+    WifiLinkMode, QUIC_PORT,
+};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
+
+#[cfg(feature = "i2p")]
+use mesh_core::i2p_overlay::I2pOverlay;
+#[cfg(feature = "tor")]
+use mesh_core::tor_overlay::TorOverlay;
+
+static RUNTIME: OnceLock<Arc<MeshRuntime>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct UiPeer {
+    pub id_hex: String,
+    pub alias: String,
+    /// 0=BLE, 1=P2P Wi-Fi, 2=LAN Wi-Fi, 3=Tor v3, 4=I2P Garlic, 5=WAN Direct
+    pub link_tier: u8,
+    pub onion_address: Option<String>,
+    pub garlic_destination: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    PeerUpdated(UiPeer),
+    Message {
+        from_alias: String,
+        from_id_hex: String,
+        channel: String,
+        text: String,
+        link_tier: u8,
+    },
+    BleOutboundChunk {
+        bytes: Vec<u8>,
+    },
+    WifiHostCommand {
+        mode: String,
+    },
+    WifiJoinCommand {
+        ssid: String,
+        passphrase: String,
+        host_ip: String,
+        port: u16,
+    },
+    Status {
+        peers: u32,
+        lan_links: u32,
+        direct_wifi_links: u32,
+        tor_links: u32,
+        garlic_links: u32,
+        queued: u32,
+    },
+    TorStatus {
+        ready: bool,
+        progress_pct: u8,
+        message: String,
+        onion_address: Option<String>,
+    },
+    GarlicStatus {
+        ready: bool,
+        message: String,
+        destination: Option<String>,
+    },
+}
+
+struct OverlaySlots {
+    #[cfg(feature = "tor")]
+    tor: Option<Arc<TorOverlay>>,
+    #[cfg(feature = "i2p")]
+    i2p: Option<Arc<I2pOverlay>>,
+    tor_enabled: bool,
+    i2p_enabled: bool,
+}
+
+struct BridgeTransport {
+    ui_tx: broadcast::Sender<UiEvent>,
+    quic: Arc<QuicPlane>,
+    overlays: Arc<RwLock<OverlaySlots>>,
+    peer_book: Arc<Mutex<PeerBook>>,
+    wifi_host_waiter: Mutex<Option<oneshot::Sender<(String, String, String)>>>,
+    #[cfg(target_os = "linux")]
+    linux_ble: RwLock<Option<Arc<mesh_transports::linux_ble::LinuxBleHandle>>>,
+    #[cfg(target_os = "windows")]
+    windows_wifi: Mutex<Option<mesh_transports::windows_wifi::WindowsWifiHost>>,
+}
+
+#[async_trait]
+impl TransportBackend for BridgeTransport {
+    async fn broadcast_ble_envelope(&self, raw: Vec<u8>) -> Result<()> {
+        let tx_id: u32 = rand::random();
+        let chunks = fragment_for_ble(tx_id, &raw);
+        for chunk in chunks {
+            #[cfg(target_os = "linux")]
+            if let Some(ble) = self.linux_ble.read().await.as_ref() {
+                ble.broadcast_chunk(&chunk).await;
+            }
+            let _ = self.ui_tx.send(UiEvent::BleOutboundChunk { bytes: chunk });
+        }
+        Ok(())
+    }
+
+    async fn send_quic_envelope(&self, peer: NodeId, raw: Vec<u8>) -> Result<()> {
+        self.quic.send_envelope(peer, &raw).await
+    }
+
+    async fn broadcast_quic_envelope(&self, raw: Vec<u8>, exclude: Option<NodeId>) {
+        self.quic.broadcast_envelope(&raw, exclude).await;
+    }
+
+    async fn connect_lan_peer(&self, peer: NodeId, addrs: Vec<SocketAddr>) -> Result<()> {
+        self.quic
+            .ensure_connected(peer, &addrs, LinkKind::LanWifi)
+            .await
+    }
+
+    async fn connected_lan_peers(&self) -> Vec<(NodeId, SocketAddr)> {
+        self.quic.connected_lan_peers().await
+    }
+
+    async fn send_overlay_envelope(&self, peer: NodeId, raw: Vec<u8>) -> Result<()> {
+        let slots = self.overlays.read().await;
+        #[cfg(feature = "tor")]
+        if slots.tor_enabled {
+            if let Some(tor) = &slots.tor {
+                if tor.send_envelope(peer, &raw).await.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        #[cfg(feature = "i2p")]
+        if slots.i2p_enabled {
+            if let Some(i2p) = &slots.i2p {
+                if i2p.send_envelope(peer, &raw).await.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = (&slots, peer, raw);
+        bail!("no active anonymous overlay stream for peer")
+    }
+
+    async fn broadcast_overlay_envelope(&self, raw: Vec<u8>, exclude: Option<NodeId>) {
+        let slots = self.overlays.read().await;
+        #[cfg(feature = "tor")]
+        if slots.tor_enabled {
+            if let Some(tor) = &slots.tor {
+                tor.broadcast_envelope(&raw, exclude).await;
+            }
+        }
+        #[cfg(feature = "i2p")]
+        if slots.i2p_enabled {
+            if let Some(i2p) = &slots.i2p {
+                i2p.broadcast_envelope(&raw, exclude).await;
+            }
+        }
+        let _ = (&slots, raw, exclude);
+    }
+
+    async fn connect_overlay_peer(&self, peer: NodeId, endpoints: OverlayEndpoints) -> Result<()> {
+        let slots = self.overlays.read().await;
+        #[cfg(feature = "tor")]
+        if slots.tor_enabled {
+            if let (Some(tor), Some(onion)) = (&slots.tor, endpoints.onion_v3.as_deref()) {
+                let _ = tor.ensure_connected(peer, onion).await;
+            }
+        }
+        #[cfg(feature = "i2p")]
+        if slots.i2p_enabled {
+            if let (Some(i2p), Some(dest)) = (&slots.i2p, endpoints.i2p_dest.as_deref()) {
+                let _ = i2p.ensure_connected(peer, dest).await;
+            }
+        }
+        let _ = (&slots, peer, endpoints);
+        Ok(())
+    }
+
+    async fn local_overlay_endpoints(&self) -> OverlayEndpoints {
+        let slots = self.overlays.read().await;
+        let mut ep = OverlayEndpoints::default();
+        #[cfg(feature = "tor")]
+        if slots.tor_enabled {
+            if let Some(tor) = &slots.tor {
+                ep.onion_v3 = Some(tor.onion_address().to_string());
+            }
+        }
+        #[cfg(feature = "i2p")]
+        if slots.i2p_enabled {
+            if let Some(i2p) = &slots.i2p {
+                ep.i2p_dest = Some(i2p.local_destination().to_string());
+            }
+        }
+        let _ = &slots;
+        ep
+    }
+
+    async fn known_overlay_peers(&self, limit: usize) -> Vec<(NodeId, OverlayEndpoints)> {
+        self.peer_book.lock().await.sample_overlay_peers(limit)
+    }
+
+    async fn start_wifi_host(&self, mode: WifiLinkMode) -> Result<(String, String, String)> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(creds) = mesh_transports::linux_wifi::start_linux_p2p_go().await {
+                return Ok(creds);
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let _ = mode;
+            let suffix: u16 = rand::random();
+            let ssid = format!("DIRECT-AETHER-{suffix:04X}");
+            let pass = format!("aether-{:08x}", rand::random::<u32>());
+            let host = mesh_transports::windows_wifi::WindowsWifiHost::start(&ssid, &pass)?;
+            let creds = (
+                host.ssid.clone(),
+                host.passphrase.clone(),
+                host.host_ip.clone(),
+            );
+            *self.windows_wifi.lock().await = Some(host);
+            Ok(creds)
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let (tx, rx) = oneshot::channel();
+            *self.wifi_host_waiter.lock().await = Some(tx);
+            let _ = self.ui_tx.send(UiEvent::WifiHostCommand {
+                mode: format!("{mode:?}"),
+            });
+
+            match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(creds)) => Ok(creds),
+                _ => bail!("timed out waiting for native Wi-Fi host credentials"),
+            }
+        }
+    }
+
+    async fn join_wifi_peer(
+        &self,
+        _mode: WifiLinkMode,
+        ssid: &str,
+        passphrase: &str,
+        host_ip: &str,
+        port: u16,
+    ) -> Result<()> {
+        let _ = self.ui_tx.send(UiEvent::WifiJoinCommand {
+            ssid: ssid.into(),
+            passphrase: passphrase.into(),
+            host_ip: host_ip.into(),
+            port,
+        });
+        Ok(())
+    }
+
+    async fn set_power_mode(&self, _mode: PowerMode) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct MeshRuntime {
+    data_dir: PathBuf,
+    engine: Arc<MeshEngine>,
+    quic: Arc<QuicPlane>,
+    transport: Arc<BridgeTransport>,
+    overlays: Arc<RwLock<OverlaySlots>>,
+    overlay_in_tx: mpsc::Sender<InboundOverlayPacket>,
+    ui_tx: broadcast::Sender<UiEvent>,
+    peer_book: Arc<Mutex<PeerBook>>,
+    _lan_discovery: Option<LanDiscovery>,
+}
+
+pub async fn start_mesh(
+    alias: String,
+    data_dir: String,
+    wifi_aware: bool,
+    wifi_direct_go: bool,
+    enable_tor: bool,
+    enable_garlic: bool,
+    sink: StreamSink<UiEvent>,
+) -> Result<()> {
+    let data_path = PathBuf::from(&data_dir);
+    let identity = Arc::new(load_or_create_identity(&data_path)?);
+    let peer_book = Arc::new(Mutex::new(PeerBook::load(&data_path)?));
+
+    let (ui_tx, mut ui_rx) = broadcast::channel(256);
+    let (quic_in_tx, mut quic_in_rx) = mpsc::channel::<InboundQuicPacket>(256);
+    let (overlay_in_tx, mut overlay_in_rx) = mpsc::channel::<InboundOverlayPacket>(256);
+
+    // Bind dual-stack QUIC endpoint on default port 41777 (fallback to ephemeral port if occupied).
+    let quic = QuicPlane::bind_dual_stack(QUIC_PORT, quic_in_tx.clone())
+        .or_else(|_| QuicPlane::bind_dual_stack(0, quic_in_tx))?;
+    let active_quic_port = quic.local_addr().map(|a| a.port()).unwrap_or(QUIC_PORT);
+
+    let overlays = Arc::new(RwLock::new(OverlaySlots {
+        #[cfg(feature = "tor")]
+        tor: None,
+        #[cfg(feature = "i2p")]
+        i2p: None,
+        tor_enabled: enable_tor,
+        i2p_enabled: enable_garlic,
+    }));
+
+    let transport = Arc::new(BridgeTransport {
+        ui_tx: ui_tx.clone(),
+        quic: quic.clone(),
+        overlays: overlays.clone(),
+        peer_book: peer_book.clone(),
+        wifi_host_waiter: Mutex::new(None),
+        #[cfg(target_os = "linux")]
+        linux_ble: RwLock::new(None),
+        #[cfg(target_os = "windows")]
+        windows_wifi: Mutex::new(None),
+    });
+
+    let caps = RadioCaps {
+        wifi_aware,
+        wifi_direct_go,
+        soft_ap_client: true,
+        battery_tier: if cfg!(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos"
+        )) {
+            2
+        } else {
+            1
+        },
+    };
+
+    let privacy = if enable_tor || enable_garlic {
+        PrivacyProfile::AnonymousWan
+    } else {
+        PrivacyProfile::LocalOnly
+    };
+
+    let engine = Arc::new(MeshEngine::with_options(
+        alias.clone(),
+        caps,
+        identity.clone(),
+        transport.clone(),
+        privacy,
+        active_quic_port,
+    ));
+
+    // 1. Start native Linux BlueZ dual-role BLE adapter when running on Linux desktop.
+    #[cfg(target_os = "linux")]
+    {
+        let ble_eng = engine.clone();
+        let ble_transport = transport.clone();
+        tokio::spawn(async move {
+            let rt_handle = tokio::runtime::Handle::current();
+            if let Ok(handle) = mesh_transports::linux_ble::LinuxBleHandle::start(move |chunk| {
+                let eng = ble_eng.clone();
+                rt_handle.spawn(async move {
+                    let _ = eng.ingest_ble_fragment(&chunk).await;
+                });
+            })
+            .await
+            {
+                *ble_transport.linux_ble.write().await = Some(handle);
+            }
+        });
+    }
+
+    // 2. Feed inbound LAN + P2P QUIC packets directly into MeshEngine.
+    let quic_eng = engine.clone();
+    tokio::spawn(async move {
+        while let Some(pkt) = quic_in_rx.recv().await {
+            let _ = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await;
+        }
+    });
+
+    // 3. Feed inbound Tor + I2P overlay packets directly into MeshEngine.
+    let ov_eng = engine.clone();
+    tokio::spawn(async move {
+        while let Some(pkt) = overlay_in_rx.recv().await {
+            let _ = ov_eng.ingest_envelope(&pkt.raw, pkt.kind).await;
+        }
+    });
+
+    // 4. Start mDNS + UDP multicast/broadcast LAN discovery (router/modem/extender/AP/Ethernet).
+    let (lan_tx, mut lan_rx) = mpsc::channel(64);
+    let lan_discovery =
+        LanDiscovery::start(identity, alias, active_quic_port, lan_tx).await.ok();
+
+    let dial_quic = quic.clone();
+    let dial_eng = engine.clone();
+    tokio::spawn(async move {
+        while let Some(peer) = lan_rx.recv().await {
+            if dial_quic
+                .ensure_connected(peer.node_id, &peer.addrs, LinkKind::LanWifi)
+                .await
+                .is_ok()
+            {
+                let _ = dial_eng.broadcast_beacon().await;
+            }
+        }
+    });
+
+    let runtime = Arc::new(MeshRuntime {
+        data_dir: data_path,
+        engine: engine.clone(),
+        quic,
+        transport,
+        overlays,
+        overlay_in_tx,
+        ui_tx: ui_tx.clone(),
+        peer_book: peer_book.clone(),
+        _lan_discovery: lan_discovery,
+    });
+    let _ = RUNTIME.set(runtime.clone());
+
+    // 5. Boot enabled anonymous internet overlays asynchronously so UI opens instantly.
+    if enable_tor {
+        spawn_tor_bootstrap(runtime.clone());
+    }
+    if enable_garlic {
+        spawn_i2p_bootstrap(runtime.clone());
+    }
+
+    // 6. Periodic 5-second presence + DTN inventory + PEX beacon.
+    let beacon_eng = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let _ = beacon_eng.broadcast_beacon().await;
+        }
+    });
+
+    // 7. Forward MeshEngine events + radio commands to Flutter StreamSink.
+    let mut eng_rx = engine.subscribe();
+    let book_persist = peer_book;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Ok(ev) = eng_rx.recv() => {
+                    let mapped = match ev {
+                        MeshEvent::PeerUpdated(p) => UiEvent::PeerUpdated(UiPeer {
+                            id_hex: hex_encode(&p.node_id),
+                            alias: p.alias,
+                            link_tier: p.link_kind.as_u8(),
+                            onion_address: p.overlay.onion_v3,
+                            garlic_destination: p.overlay.i2p_dest,
+                        }),
+                        MeshEvent::MessageReceived { from, alias, channel, text, link_kind } => {
+                            UiEvent::Message {
+                                from_alias: alias,
+                                from_id_hex: hex_encode(&from),
+                                channel,
+                                text,
+                                link_tier: link_kind.as_u8(),
+                            }
+                        }
+                        MeshEvent::OverlayPeerDiscovered { node_id, alias, endpoints } => {
+                            let mut book = book_persist.lock().await;
+                            book.upsert(node_id, alias, endpoints, now_ms());
+                            let _ = book.save();
+                            continue;
+                        }
+                        MeshEvent::StatusChanged {
+                            nearby_peers,
+                            lan_links,
+                            wifi_p2p_links,
+                            tor_links,
+                            i2p_links,
+                            queued_bundles,
+                        } => UiEvent::Status {
+                            peers: nearby_peers as u32,
+                            lan_links: lan_links as u32,
+                            direct_wifi_links: wifi_p2p_links as u32,
+                            tor_links: tor_links as u32,
+                            garlic_links: i2p_links as u32,
+                            queued: queued_bundles as u32,
+                        },
+                        _ => continue,
+                    };
+                    if sink.add(mapped).is_err() {
+                        break;
+                    }
+                }
+                Ok(cmd) = ui_rx.recv() => {
+                    if sink.add(cmd).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn spawn_tor_bootstrap(rt: Arc<MeshRuntime>) {
+    #[cfg(feature = "tor")]
+    tokio::spawn(async move {
+        let (prog_tx, mut prog_rx) = mpsc::channel::<(u8, String)>(32);
+        let ui_prog = rt.ui_tx.clone();
+        tokio::spawn(async move {
+            while let Some((pct, msg)) = prog_rx.recv().await {
+                let _ = ui_prog.send(UiEvent::TorStatus {
+                    ready: false,
+                    progress_pct: pct,
+                    message: msg,
+                    onion_address: None,
+                });
+            }
+        });
+
+        match TorOverlay::start(&rt.data_dir, rt.overlay_in_tx.clone(), prog_tx).await {
+            Ok(tor) => {
+                let onion = tor.onion_address().to_string();
+                rt.overlays.write().await.tor = Some(tor);
+                let _ = rt.ui_tx.send(UiEvent::TorStatus {
+                    ready: true,
+                    progress_pct: 100,
+                    message: "Tor v3 onion ready".into(),
+                    onion_address: Some(onion),
+                });
+                reconnect_saved_overlay_peers(&rt).await;
+                let _ = rt.engine.broadcast_beacon().await;
+            }
+            Err(e) => {
+                let _ = rt.ui_tx.send(UiEvent::TorStatus {
+                    ready: false,
+                    progress_pct: 0,
+                    message: format!("Tor unavailable: {e}"),
+                    onion_address: None,
+                });
+            }
+        }
+    });
+    #[cfg(not(feature = "tor"))]
+    {
+        let _ = rt.ui_tx.send(UiEvent::TorStatus {
+            ready: false,
+            progress_pct: 0,
+            message: "Tor feature disabled at build time".into(),
+            onion_address: None,
+        });
+    }
+}
+
+fn spawn_i2p_bootstrap(rt: Arc<MeshRuntime>) {
+    #[cfg(feature = "i2p")]
+    tokio::spawn(async move {
+        let _ = rt.ui_tx.send(UiEvent::GarlicStatus {
+            ready: false,
+            message: "Bootstrapping I2P router & tunnels...".into(),
+            destination: None,
+        });
+        match I2pOverlay::start(&rt.data_dir, rt.overlay_in_tx.clone()).await {
+            Ok(i2p) => {
+                let dest = i2p.local_destination().to_string();
+                rt.overlays.write().await.i2p = Some(i2p);
+                let _ = rt.ui_tx.send(UiEvent::GarlicStatus {
+                    ready: true,
+                    message: "I2P garlic tunnels ready".into(),
+                    destination: Some(dest),
+                });
+                reconnect_saved_overlay_peers(&rt).await;
+                let _ = rt.engine.broadcast_beacon().await;
+            }
+            Err(e) => {
+                let _ = rt.ui_tx.send(UiEvent::GarlicStatus {
+                    ready: false,
+                    message: format!("I2P unavailable: {e}"),
+                    destination: None,
+                });
+            }
+        }
+    });
+    #[cfg(not(feature = "i2p"))]
+    {
+        let _ = rt.ui_tx.send(UiEvent::GarlicStatus {
+            ready: false,
+            message: "I2P feature disabled at build time".into(),
+            destination: None,
+        });
+    }
+}
+
+async fn reconnect_saved_overlay_peers(rt: &Arc<MeshRuntime>) {
+    let saved = rt
+        .peer_book
+        .lock()
+        .await
+        .sample_overlay_peers(MAX_OVERLAY_PEERS);
+    for (peer_id, endpoints) in saved {
+        let _ = rt.transport.connect_overlay_peer(peer_id, endpoints).await;
+    }
+}
+
+pub async fn ingest_ble_chunk(bytes: Vec<u8>) -> Result<()> {
+    if let Some(rt) = RUNTIME.get() {
+        rt.engine.ingest_ble_fragment(&bytes).await?;
+    }
+    Ok(())
+}
+
+pub async fn send_broadcast(channel: String, text: String) -> Result<()> {
+    if let Some(rt) = RUNTIME.get() {
+        rt.engine.send_text(None, channel, text).await?;
+    }
+    Ok(())
+}
+
+pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()> {
+    let rt = RUNTIME
+        .get()
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    let peer_id = rt
+        .engine
+        .resolve_peer_by_hex_prefix(&peer_id_hex)
+        .await
+        .ok_or_else(|| anyhow!("unknown peer {peer_id_hex}"))?;
+    rt.engine
+        .send_text(Some(peer_id), peer_id_hex, text)
+        .await
+}
+
+pub async fn request_wifi_upgrade(peer_id_hex: String) -> Result<bool> {
+    let rt = RUNTIME
+        .get()
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    let peer_id = rt
+        .engine
+        .resolve_peer_by_hex_prefix(&peer_id_hex)
+        .await
+        .ok_or_else(|| anyhow!("unknown peer {peer_id_hex}"))?;
+    rt.engine.request_wifi_escalation(peer_id).await
+}
+
+pub async fn set_power_mode(mode: String) -> Result<()> {
+    if let Some(rt) = RUNTIME.get() {
+        let parsed = match mode.as_str() {
+            "Eco" => PowerMode::Eco,
+            "Boost" => PowerMode::Boost,
+            _ => PowerMode::Balanced,
+        };
+        rt.engine.set_power_mode(parsed).await?;
+    }
+    Ok(())
+}
+
+pub async fn set_privacy_profile(profile: String) -> Result<()> {
+    if let Some(rt) = RUNTIME.get() {
+        let parsed = match profile.as_str() {
+            "LocalOnly" => PrivacyProfile::LocalOnly,
+            "HybridMax" => PrivacyProfile::HybridMax,
+            _ => PrivacyProfile::AnonymousWan,
+        };
+        rt.engine.set_privacy_profile(parsed).await;
+    }
+    Ok(())
+}
+
+pub async fn set_tor_enabled(enabled: bool) -> Result<()> {
+    let Some(rt) = RUNTIME.get() else {
+        return Ok(());
+    };
+    let should_boot = {
+        let mut slots = rt.overlays.write().await;
+        slots.tor_enabled = enabled;
+        #[cfg(feature = "tor")]
+        {
+            enabled && slots.tor.is_none()
+        }
+        #[cfg(not(feature = "tor"))]
+        {
+            false
+        }
+    };
+    update_privacy_from_overlays(rt).await;
+    if should_boot {
+        spawn_tor_bootstrap(rt.clone());
+    }
+    Ok(())
+}
+
+/// Enables or disables the embedded I2P garlic routing overlay at runtime.
+pub async fn set_garlic_enabled(enabled: bool) -> Result<()> {
+    let Some(rt) = RUNTIME.get() else {
+        return Ok(());
+    };
+    let should_boot = {
+        let mut slots = rt.overlays.write().await;
+        slots.i2p_enabled = enabled;
+        #[cfg(feature = "i2p")]
+        {
+            enabled && slots.i2p.is_none()
+        }
+        #[cfg(not(feature = "i2p"))]
+        {
+            false
+        }
+    };
+    update_privacy_from_overlays(rt).await;
+    if should_boot {
+        spawn_i2p_bootstrap(rt.clone());
+    }
+    Ok(())
+}
+
+async fn update_privacy_from_overlays(rt: &Arc<MeshRuntime>) {
+    let slots = rt.overlays.read().await;
+    let profile = if slots.tor_enabled || slots.i2p_enabled {
+        PrivacyProfile::AnonymousWan
+    } else {
+        PrivacyProfile::LocalOnly
+    };
+    drop(slots);
+    rt.engine.set_privacy_profile(profile).await;
+}
+
+/// Manual LAN IP dial for strict VLANs or double-NAT extenders that block multicast/broadcast.
+pub async fn connect_manual_peer(addr: String) -> Result<()> {
+    let trimmed = addr.trim();
+    let sock: SocketAddr = if trimmed.contains(':') {
+        trimmed.parse()?
+    } else {
+        format!("{trimmed}:{QUIC_PORT}").parse()?
+    };
+    if let Some(rt) = RUNTIME.get() {
+        let temp_id = *blake3::hash(sock.to_string().as_bytes()).as_bytes();
+        rt.quic
+            .ensure_connected(temp_id, &[sock], LinkKind::LanWifi)
+            .await?;
+        rt.engine.broadcast_beacon().await?;
+    }
+    Ok(())
+}
+
+/// Returns this node's shareable `aether://...` URI (Ed25519 ID + `.onion` + I2P dest).
+pub async fn get_my_invite_uri() -> Result<String> {
+    let rt = RUNTIME
+        .get()
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    let node_id = rt.engine.node_id().await;
+    let alias = rt.engine.alias().await;
+    let endpoints = rt.transport.local_overlay_endpoints().await;
+    Ok(MeshInvite {
+        node_id,
+        alias,
+        endpoints: endpoints.sanitized_for_anonymous_egress(),
+    }
+    .to_uri())
+}
+
+/// Accepts a scanned QR code or pasted `aether://...` invite, raw `.onion`, or `.b32.i2p` string.
+pub async fn add_internet_peer(uri_or_address: String) -> Result<()> {
+    let rt = RUNTIME
+        .get()
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    let invite = MeshInvite::from_uri(&uri_or_address)?;
+
+    {
+        let mut book = rt.peer_book.lock().await;
+        book.upsert(
+            invite.node_id,
+            invite.alias.clone(),
+            invite.endpoints.clone(),
+            now_ms(),
+        );
+        let _ = book.save();
+    }
+
+    rt.transport
+        .connect_overlay_peer(invite.node_id, invite.endpoints)
+        .await?;
+    let _ = rt.engine.broadcast_beacon().await;
+    Ok(())
+}
+
+/// Callback invoked by Android/iOS native radio bridge once an autonomous Wi-Fi Direct GO is ready.
+pub async fn notify_wifi_host_ready(
+    ssid: String,
+    passphrase: String,
+    host_ip: String,
+) -> Result<()> {
+    if let Some(rt) = RUNTIME.get() {
+        if let Some(tx) = rt.transport.wifi_host_waiter.lock().await.take() {
+            let _ = tx.send((ssid, passphrase, host_ip));
+        }
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
