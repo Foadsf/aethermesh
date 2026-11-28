@@ -9,7 +9,7 @@ description = "Desktop native radio adapters (Linux BlueZ + wpa_supplicant D-Bus
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-mesh-core = { path = "../mesh-core" }
+mesh-core = { path = "../mesh-core", default-features = false }
 rand.workspace = true
 tokio.workspace = true
 tracing.workspace = true
