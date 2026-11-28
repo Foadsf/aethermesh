@@ -14,7 +14,11 @@ fn main() -> Result<()> {
 
     // Build-time packer mode: win-monolith --pack <stub.exe> <bundle.zip> <out.exe>
     if args.get(1).map(String::as_str) == Some("--pack") && args.len() == 5 {
-        return pack(Path::new(&args[2]), Path::new(&args[3]), Path::new(&args[4]));
+        return pack(
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+        );
     }
 
     // Runtime self-extracting portable launcher mode
@@ -157,7 +161,10 @@ mod tests {
         assert_eq!(len, 17);
 
         let hash = hash_payload(&out, offset, len).unwrap();
-        assert_eq!(hash, blake3::hash(b"PK\x03\x04FAKE-ZIP-DATA").to_hex().as_str());
+        assert_eq!(
+            hash,
+            blake3::hash(b"PK\x03\x04FAKE-ZIP-DATA").to_hex().as_str()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

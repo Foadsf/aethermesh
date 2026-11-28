@@ -510,10 +510,9 @@ mod tests {
         let parsed = MeshInvite::from_uri(&uri).unwrap();
         assert_eq!(parsed, invite);
 
-        let raw_onion = MeshInvite::from_uri(
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion",
-        )
-        .unwrap();
+        let raw_onion =
+            MeshInvite::from_uri("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion")
+                .unwrap();
         assert!(raw_onion.endpoints.onion_v3.is_some());
 
         let raw_i2p = MeshInvite::from_uri("abcdef123456.b32.i2p").unwrap();

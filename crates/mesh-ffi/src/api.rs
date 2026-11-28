@@ -394,8 +394,9 @@ pub async fn start_mesh(
 
     // 4. Start mDNS + UDP multicast/broadcast LAN discovery (router/modem/extender/AP/Ethernet).
     let (lan_tx, mut lan_rx) = mpsc::channel(64);
-    let lan_discovery =
-        LanDiscovery::start(identity, alias, active_quic_port, lan_tx).await.ok();
+    let lan_discovery = LanDiscovery::start(identity, alias, active_quic_port, lan_tx)
+        .await
+        .ok();
 
     let dial_quic = quic.clone();
     let dial_eng = engine.clone();
@@ -628,9 +629,7 @@ pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()
         .resolve_peer_by_hex_prefix(&peer_id_hex)
         .await
         .ok_or_else(|| anyhow!("unknown peer {peer_id_hex}"))?;
-    rt.engine
-        .send_text(Some(peer_id), peer_id_hex, text)
-        .await
+    rt.engine.send_text(Some(peer_id), peer_id_hex, text).await
 }
 
 pub async fn request_wifi_upgrade(peer_id_hex: String) -> Result<bool> {

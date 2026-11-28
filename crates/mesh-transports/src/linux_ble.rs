@@ -84,7 +84,8 @@ impl LinuxBleHandle {
                         if !uuids.contains(&svc_uuid) {
                             continue;
                         }
-                        if !dev.is_connected().await.unwrap_or(false) && dev.connect().await.is_err()
+                        if !dev.is_connected().await.unwrap_or(false)
+                            && dev.connect().await.is_err()
                         {
                             continue;
                         }

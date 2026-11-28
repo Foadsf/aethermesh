@@ -223,7 +223,8 @@ impl MeshEngine {
                 return Ok(()); // Deduplicated: already seen
             }
             // Store-and-forward retention for non-beacon payloads (bounded to MAX_DTN_BUNDLES).
-            if !matches!(env.payload, Payload::Beacon { .. }) && st.dtn_store.len() < MAX_DTN_BUNDLES
+            if !matches!(env.payload, Payload::Beacon { .. })
+                && st.dtn_store.len() < MAX_DTN_BUNDLES
             {
                 st.dtn_store.insert(env.id, env.clone());
             }
@@ -853,7 +854,11 @@ mod tests {
             Vec::new()
         }
         async fn start_wifi_host(&self, _mode: WifiLinkMode) -> Result<(String, String, String)> {
-            Ok(("DIRECT-AETHER".into(), "pass1234".into(), "192.168.49.1".into()))
+            Ok((
+                "DIRECT-AETHER".into(),
+                "pass1234".into(),
+                "192.168.49.1".into(),
+            ))
         }
         async fn join_wifi_peer(
             &self,
@@ -1063,7 +1068,10 @@ mod tests {
             .await
             .unwrap();
 
-        let escalated = host.request_wifi_escalation(peer_id.node_id()).await.unwrap();
+        let escalated = host
+            .request_wifi_escalation(peer_id.node_id())
+            .await
+            .unwrap();
         assert!(
             !escalated,
             "SoftAP escalation must be suppressed when peer is already on LanWifi"

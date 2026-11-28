@@ -217,7 +217,11 @@ fn build_lan_udp_socket() -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_udp)?)
 }
 
-fn build_signed_lan_beacon(identity: &NodeIdentity, alias: &str, quic_port: u16) -> Result<Vec<u8>> {
+fn build_signed_lan_beacon(
+    identity: &NodeIdentity,
+    alias: &str,
+    quic_port: u16,
+) -> Result<Vec<u8>> {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -240,7 +244,8 @@ fn verify_lan_beacon(pkt: &LanBeaconPacket) -> bool {
     let Ok(sig_arr): std::result::Result<[u8; 64], _> = pkt.signature.as_slice().try_into() else {
         return false;
     };
-    let Ok(body) = postcard::to_allocvec(&(&pkt.node_id, &pkt.alias, pkt.quic_port, pkt.timestamp_ms))
+    let Ok(body) =
+        postcard::to_allocvec(&(&pkt.node_id, &pkt.alias, pkt.quic_port, pkt.timestamp_ms))
     else {
         return false;
     };

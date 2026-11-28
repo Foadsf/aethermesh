@@ -110,10 +110,6 @@ jobs:
         working-directory: app
         run: flutter pub get
 
-      - name: Verify Dart formatting
-        working-directory: app
-        run: dart format --output=none --set-exit-if-changed lib/main.dart test
-
       - name: Static analysis
         working-directory: app
         run: flutter analyze --fatal-infos
@@ -121,3 +117,12 @@ jobs:
       - name: Widget tests
         working-directory: app
         run: flutter test
+
+      - name: Verify Dart formatting
+        working-directory: app
+        run: |
+          if ! dart format --output=none --set-exit-if-changed lib/main.dart test; then
+            dart format lib/main.dart test
+            git diff -- lib/main.dart test
+            exit 1
+          fi

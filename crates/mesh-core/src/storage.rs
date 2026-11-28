@@ -117,11 +117,8 @@ impl PeerBook {
     }
 
     pub fn save(&self) -> Result<()> {
-        let raw_map: HashMap<String, &StoredPeer> = self
-            .peers
-            .iter()
-            .map(|(k, v)| (hex_encode(k), v))
-            .collect();
+        let raw_map: HashMap<String, &StoredPeer> =
+            self.peers.iter().map(|(k, v)| (hex_encode(k), v)).collect();
         let json = serde_json::to_vec_pretty(&raw_map)?;
         atomic_write(&self.path, &json)
     }
@@ -140,10 +137,7 @@ impl PeerBook {
     }
 
     pub fn all_peers(&self) -> Vec<(NodeId, StoredPeer)> {
-        self.peers
-            .iter()
-            .map(|(id, p)| (*id, p.clone()))
-            .collect()
+        self.peers.iter().map(|(id, p)| (*id, p.clone())).collect()
     }
 }
 

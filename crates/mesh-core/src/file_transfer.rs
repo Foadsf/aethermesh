@@ -71,11 +71,14 @@ impl FileReassembler {
             bail!("invalid file chunk bounds: {chunk_index}/{total_chunks}");
         }
 
-        let entry = self.in_flight.entry(file_hash).or_insert_with(|| PartialFile {
-            file_name: file_name.to_string(),
-            total_chunks,
-            chunks: vec![None; total_chunks as usize],
-        });
+        let entry = self
+            .in_flight
+            .entry(file_hash)
+            .or_insert_with(|| PartialFile {
+                file_name: file_name.to_string(),
+                total_chunks,
+                chunks: vec![None; total_chunks as usize],
+            });
 
         if entry.total_chunks != total_chunks {
             bail!("mismatched total_chunks for file transfer");
