@@ -317,8 +317,8 @@ class _MeshShellState extends State<MeshShell>
       return;
     }
     try {
-      final info =
-          await _radioMethod.invokeMapMethod<String, dynamic>('getPlatformInfo');
+      final info = await _radioMethod
+          .invokeMapMethod<String, dynamic>('getPlatformInfo');
       if (info != null) {
         _androidSdkInt = (info['sdkInt'] as int?) ?? 31;
         final device = info['device'] as String? ?? 'Android';
@@ -328,7 +328,8 @@ class _MeshShellState extends State<MeshShell>
         _platformSummary =
             '$device · Android $release (API $_androidSdkInt) · BT=${btEnabled ? "on" : "off"} · Aware=$aware';
         _addLog('INFO', 'android', 'Platform probe: $_platformSummary');
-        _addLog('DEBUG', 'perms', 'Native checkSelfPermission: ${info['permissions']}');
+        _addLog('DEBUG', 'perms',
+            'Native checkSelfPermission: ${info['permissions']}');
       }
     } catch (e) {
       _addLog('WARN', 'android', 'getPlatformInfo failed: $e');
@@ -395,7 +396,8 @@ class _MeshShellState extends State<MeshShell>
   Future<void> _handleAllowButtonPressed() async {
     HapticFeedback.selectionClick();
     if (_permissionsPermanentlyDenied) {
-      _addLog('INFO', 'perms', 'Opening Android App Settings for denied permissions');
+      _addLog('INFO', 'perms',
+          'Opening Android App Settings for denied permissions');
       await openAppSettings();
       return;
     }
@@ -466,7 +468,8 @@ class _MeshShellState extends State<MeshShell>
     } else if (Platform.isAndroid) {
       // Even before BLE permissions are granted, still enable LAN MulticastLock via startBle
       // (RadioBridge starts each radio independently without failing).
-      _addLog('INFO', 'radio', 'Starting LAN multicast discovery while awaiting BLE grant');
+      _addLog('INFO', 'radio',
+          'Starting LAN multicast discovery while awaiting BLE grant');
       try {
         await _radioMethod.invokeMethod<dynamic>('startBle');
       } catch (e) {
@@ -585,7 +588,8 @@ class _MeshShellState extends State<MeshShell>
           if (mounted) setState(() => _statusToast = null);
         case UiEvent_WifiHostCommand():
           if (Platform.isAndroid) {
-            _addLog('INFO', 'wifi', 'Starting Android Wi-Fi Direct Group Owner');
+            _addLog(
+                'INFO', 'wifi', 'Starting Android Wi-Fi Direct Group Owner');
             try {
               final creds = await _radioMethod
                   .invokeMapMethod<String, dynamic>('startWifiHost');
