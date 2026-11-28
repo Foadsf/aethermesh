@@ -32,12 +32,8 @@ impl TorOverlay {
         std::fs::create_dir_all(&arti_state)?;
         std::fs::create_dir_all(&arti_cache)?;
 
-        let mut cfg_builder = TorClientConfigBuilder::default();
-        cfg_builder
-            .storage()
-            .state_dir(arti_state.into())
-            .cache_dir(arti_cache.into());
-        let config = cfg_builder.build()?;
+        let config =
+            TorClientConfigBuilder::from_directories(&arti_state, &arti_cache).build()?;
 
         // Create unbootstrapped first so the GUI receives live bootstrap progress percentages.
         let client = TorClient::builder().config(config).create_unbootstrapped()?;
