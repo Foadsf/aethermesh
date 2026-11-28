@@ -66,6 +66,66 @@ class AetherPalette {
         ),
     };
 
+/// Returns the required and optional Android runtime permissions for a given API level (`Build.VERSION.SDK_INT`).
+///
+/// Prevents requesting API-33+ permissions (such as `NEARBY_WIFI_DEVICES`) on Android 12 (API 31/32)
+/// or API-31+ Bluetooth runtime permissions on Android <= 11, where `permission_handler` otherwise
+/// returns `denied` without displaying a system dialog.
+({List<Permission> required, List<Permission> optional})
+    androidPermissionSpecForSdk(int sdkInt) {
+  if (sdkInt >= 33) {
+    return (
+      required: const [
+        Permission.bluetoothScan,
+        Permission.bluetoothAdvertise,
+        Permission.bluetoothConnect,
+      ],
+      optional: const [
+        Permission.nearbyWifiDevices,
+        Permission.notification,
+      ],
+    );
+  }
+  if (sdkInt >= 31) {
+    return (
+      required: const [
+        Permission.bluetoothScan,
+        Permission.bluetoothAdvertise,
+        Permission.bluetoothConnect,
+      ],
+      optional: const [
+        Permission.locationWhenInUse,
+      ],
+    );
+  }
+  return (
+    required: const [Permission.locationWhenInUse],
+    optional: const [],
+  );
+}
+
+class _LogEntry {
+  final DateTime at;
+  final String level;
+  final String source;
+  final String message;
+
+  const _LogEntry({
+    required this.at,
+    required this.level,
+    required this.source,
+    required this.message,
+  });
+
+  String formatLine() {
+    final hh = at.hour.toString().padLeft(2, '0');
+    final mm = at.minute.toString().padLeft(2, '0');
+    final ss = at.second.toString().padLeft(2, '0');
+    final ms = at.millisecond.toString().padLeft(3, '0');
+    return '[$hh:$mm:$ss.$ms] [$level] [$source] $message';
+  }
+}
+
 class AetherMeshApp extends StatelessWidget {
   final bool autoBoot;
 
@@ -136,15 +196,18 @@ class MeshShell extends StatefulWidget {
 }
 
 class _MeshShellState extends State<MeshShell>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const _radioMethod = MethodChannel('dev.aethermesh/radio');
   static const _radioEvents = EventChannel('dev.aethermesh/radio_events');
+  static const _maxLogs = 500;
 
   final _msgController = TextEditingController();
   final _manualIpCtrl = TextEditingController();
   final _scrollController = ScrollController();
   final _messages = <_ChatItem>[];
   final _peers = <String, UiPeer>{};
+  final _logs = <_LogEntry>[];
+  final _logVersion = ValueNotifier<int>(0);
 
   late final AnimationController _pulseCtrl;
   StreamSubscription<dynamic>? _radioSub;
@@ -163,6 +226,10 @@ class _MeshShellState extends State<MeshShell>
   String? _activePeerId; // null = Nearby Mesh (mesh-wide room)
   String? _statusToast;
   bool _needsRadioPermissions = false;
+  bool _permissionsPermanentlyDenied = false;
+  String? _permissionDetail;
+  int _androidSdkInt = 31;
+  String _platformSummary = '';
 
   bool _torEnabled = true;
   bool _i2pEnabled = false;
@@ -172,25 +239,61 @@ class _MeshShellState extends State<MeshShell>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pulseCtrl = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 3),
     )..repeat();
     _myAlias = 'node-${DateTime.now().millisecondsSinceEpoch % 9000 + 1000}';
+    _addLog('INFO', 'ui', 'AetherMesh UI initialized (alias=$_myAlias)');
     if (widget.autoBoot) {
       unawaited(_bootMesh());
     }
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        widget.autoBoot &&
+        Platform.isAndroid &&
+        _needsRadioPermissions) {
+      _addLog('INFO', 'perms', 'App resumed; re-checking Android permissions');
+      unawaited(_recheckPermissionsAfterResume());
+    }
+  }
+
+  Future<void> _recheckPermissionsAfterResume() async {
+    final granted = await _ensureMobilePermissions(requestFromOs: false);
+    if (granted) {
+      await _startNativeMobileRadios();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _radioSub?.cancel();
     _meshSub?.cancel();
     _pulseCtrl.dispose();
     _msgController.dispose();
     _manualIpCtrl.dispose();
     _scrollController.dispose();
+    _logVersion.dispose();
     super.dispose();
+  }
+
+  void _addLog(String level, String source, String message) {
+    final entry = _LogEntry(
+      at: DateTime.now(),
+      level: level,
+      source: source,
+      message: message,
+    );
+    _logs.add(entry);
+    if (_logs.length > _maxLogs) {
+      _logs.removeAt(0);
+    }
+    _logVersion.value++;
   }
 
   Future<String> _resolveDataDir() async {
@@ -208,48 +311,171 @@ class _MeshShellState extends State<MeshShell>
     return dir.path;
   }
 
-  Future<bool> _ensureMobilePermissions() async {
-    if (!Platform.isAndroid) return true;
-    final statuses = await <Permission>[
-      Permission.bluetoothScan,
-      Permission.bluetoothAdvertise,
-      Permission.bluetoothConnect,
-      Permission.nearbyWifiDevices,
-    ].request();
-    final granted = statuses.values.every(
-      (s) => s.isGranted || s.isLimited,
-    );
-    if (mounted) {
-      setState(() => _needsRadioPermissions = !granted);
+  Future<void> _probeAndroidPlatform() async {
+    if (!Platform.isAndroid) {
+      _platformSummary = Platform.operatingSystem;
+      return;
     }
+    try {
+      final info =
+          await _radioMethod.invokeMapMethod<String, dynamic>('getPlatformInfo');
+      if (info != null) {
+        _androidSdkInt = (info['sdkInt'] as int?) ?? 31;
+        final device = info['device'] as String? ?? 'Android';
+        final release = info['release'] as String? ?? '?';
+        final btEnabled = info['btEnabled'] == true;
+        final aware = info['wifiAwareAvailable'] == true;
+        _platformSummary =
+            '$device · Android $release (API $_androidSdkInt) · BT=${btEnabled ? "on" : "off"} · Aware=$aware';
+        _addLog('INFO', 'android', 'Platform probe: $_platformSummary');
+        _addLog('DEBUG', 'perms', 'Native checkSelfPermission: ${info['permissions']}');
+      }
+    } catch (e) {
+      _addLog('WARN', 'android', 'getPlatformInfo failed: $e');
+    }
+  }
+
+  Future<bool> _ensureMobilePermissions({bool requestFromOs = true}) async {
+    if (!Platform.isAndroid) return true;
+    await _probeAndroidPlatform();
+    final spec = androidPermissionSpecForSdk(_androidSdkInt);
+    final all = [...spec.required, ...spec.optional];
+
+    Map<Permission, PermissionStatus> statuses;
+    if (requestFromOs) {
+      _addLog(
+        'INFO',
+        'perms',
+        'Requesting API-$_androidSdkInt permissions: ${all.map((p) => p.toString()).join(', ')}',
+      );
+      statuses = await all.request();
+    } else {
+      statuses = <Permission, PermissionStatus>{};
+      for (final p in all) {
+        statuses[p] = await p.status;
+      }
+    }
+
+    for (final entry in statuses.entries) {
+      _addLog('DEBUG', 'perms', '${entry.key} -> ${entry.value}');
+    }
+
+    final missingRequired = <Permission>[];
+    var anyPermDenied = false;
+    for (final p in spec.required) {
+      final st = statuses[p] ?? PermissionStatus.denied;
+      if (!(st.isGranted || st.isLimited)) {
+        missingRequired.add(p);
+        if (st.isPermanentlyDenied || st.isRestricted) {
+          anyPermDenied = true;
+        }
+      }
+    }
+
+    final granted = missingRequired.isEmpty;
+    if (mounted) {
+      setState(() {
+        _needsRadioPermissions = !granted;
+        _permissionsPermanentlyDenied = anyPermDenied;
+        _permissionDetail = granted
+            ? null
+            : 'Missing (${_androidSdkInt > 0 ? "API $_androidSdkInt" : "Android"}): ${missingRequired.map((p) => p.toString().replaceFirst('Permission.', '')).join(', ')}';
+      });
+    }
+    _addLog(
+      granted ? 'INFO' : 'WARN',
+      'perms',
+      granted
+          ? 'All required Android radio permissions granted'
+          : 'Required permissions missing: $missingRequired (permanentlyDenied=$anyPermDenied)',
+    );
     return granted;
+  }
+
+  Future<void> _handleAllowButtonPressed() async {
+    HapticFeedback.selectionClick();
+    if (_permissionsPermanentlyDenied) {
+      _addLog('INFO', 'perms', 'Opening Android App Settings for denied permissions');
+      await openAppSettings();
+      return;
+    }
+    final ok = await _ensureMobilePermissions(requestFromOs: true);
+    if (ok) {
+      await _startNativeMobileRadios();
+    } else if (_permissionsPermanentlyDenied && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Android blocked the prompt — tap Open Settings to grant Nearby Devices / Bluetooth.',
+          ),
+        ),
+      );
+    }
+  }
+
+  void _attachMobileRadioEventStream() {
+    if (!(Platform.isAndroid || Platform.isIOS)) return;
+    _radioSub ??= _radioEvents.receiveBroadcastStream().listen((event) {
+      if (event is Map) {
+        final type = event['type'];
+        if (type == 'ble_rx') {
+          final raw = event['bytes'];
+          if (raw is Uint8List) {
+            unawaited(ingestBleChunk(bytes: raw));
+          }
+        } else if (type == 'log') {
+          _addLog(
+            event['level'] as String? ?? 'DEBUG',
+            event['source'] as String? ?? 'native',
+            event['msg'] as String? ?? '',
+          );
+        }
+      }
+    });
   }
 
   Future<void> _startNativeMobileRadios() async {
     if (!(Platform.isAndroid || Platform.isIOS)) return;
-    _radioSub ??= _radioEvents.receiveBroadcastStream().listen((event) {
-      if (event is Map && event['type'] == 'ble_rx') {
-        final raw = event['bytes'];
-        if (raw is Uint8List) {
-          unawaited(ingestBleChunk(bytes: raw));
-        }
-      }
-    });
+    _attachMobileRadioEventStream();
     try {
-      await _radioMethod.invokeMethod<bool>('startBle');
-      if (mounted) setState(() => _needsRadioPermissions = false);
-    } catch (_) {
-      if (mounted) setState(() => _needsRadioPermissions = true);
+      final res = await _radioMethod.invokeMethod<dynamic>('startBle');
+      _addLog('INFO', 'radio', 'Native startBle result: $res');
+      if (mounted) {
+        setState(() {
+          _needsRadioPermissions = false;
+          _permissionsPermanentlyDenied = false;
+          _permissionDetail = null;
+        });
+      }
+    } catch (e) {
+      _addLog('ERROR', 'radio', 'Native startBle threw: $e');
+      if (mounted) {
+        setState(() {
+          _needsRadioPermissions = true;
+          _permissionDetail = 'Radio start error: $e';
+        });
+      }
     }
   }
 
   Future<void> _bootMesh() async {
-    final permsOk = await _ensureMobilePermissions();
+    _attachMobileRadioEventStream();
+    final permsOk = await _ensureMobilePermissions(requestFromOs: true);
     if (permsOk) {
       await _startNativeMobileRadios();
+    } else if (Platform.isAndroid) {
+      // Even before BLE permissions are granted, still enable LAN MulticastLock via startBle
+      // (RadioBridge starts each radio independently without failing).
+      _addLog('INFO', 'radio', 'Starting LAN multicast discovery while awaiting BLE grant');
+      try {
+        await _radioMethod.invokeMethod<dynamic>('startBle');
+      } catch (e) {
+        _addLog('WARN', 'radio', 'Deferred radio init notice: $e');
+      }
     }
 
     final dataDir = await _resolveDataDir();
+    _addLog('INFO', 'core', 'Starting Rust MeshEngine (dataDir=$dataDir)');
     _meshSub = startMesh(
       alias: _myAlias,
       dataDir: dataDir,
@@ -262,6 +488,11 @@ class _MeshShellState extends State<MeshShell>
       if (!mounted) return;
       switch (event) {
         case UiEvent_PeerUpdated(:final field0):
+          _addLog(
+            'INFO',
+            'mesh',
+            'Peer updated: ${field0.alias} (tier=${field0.linkTier})',
+          );
           setState(() => _peers[field0.idHex] = field0);
         case UiEvent_Message(
             :final fromAlias,
@@ -269,6 +500,11 @@ class _MeshShellState extends State<MeshShell>
             :final text,
             :final linkTier,
           ):
+          _addLog(
+            'INFO',
+            'mesh',
+            'Message from $fromAlias on #$channel (tier=$linkTier)',
+          );
           setState(() {
             _messages.add(
               _ChatItem(
@@ -302,17 +538,26 @@ class _MeshShellState extends State<MeshShell>
             :final ready,
             :final progressPct,
             :final message,
+            :final onionAddress,
           ):
+          _addLog(
+            'INFO',
+            'tor',
+            'Tor ready=$ready pct=$progressPct% msg=$message onion=${onionAddress ?? "-"}',
+          );
           setState(() {
             _torStatusText = ready
                 ? 'Ready · $_torLinks onion peers'
                 : 'Bootstrapping $progressPct% · $message';
           });
         case UiEvent_GarlicStatus(:final ready, :final message):
+          _addLog('INFO', 'i2p', 'I2P ready=$ready msg=$message');
           setState(() {
             _i2pStatusText =
                 ready ? 'Tunnels ready · $_i2pLinks I2P peers' : message;
           });
+        case UiEvent_DebugLog(:final level, :final target, :final message):
+          _addLog(level, target, message);
         case UiEvent_BleOutboundChunk(:final bytes):
           if (Platform.isAndroid || Platform.isIOS) {
             try {
@@ -320,9 +565,12 @@ class _MeshShellState extends State<MeshShell>
                 'bleBroadcast',
                 {'chunk': bytes},
               );
-            } catch (_) {}
+            } catch (e) {
+              _addLog('WARN', 'ble', 'bleBroadcast failed: $e');
+            }
           }
         case UiEvent_WifiJoinCommand(:final ssid, :final passphrase):
+          _addLog('INFO', 'wifi', 'Joining direct Wi-Fi SSID=$ssid');
           setState(
             () => _statusToast = 'Joining direct Wi-Fi link ($ssid)...',
           );
@@ -331,10 +579,13 @@ class _MeshShellState extends State<MeshShell>
               'ssid': ssid,
               'passphrase': passphrase,
             });
-          } catch (_) {}
+          } catch (e) {
+            _addLog('ERROR', 'wifi', 'joinWifi failed: $e');
+          }
           if (mounted) setState(() => _statusToast = null);
         case UiEvent_WifiHostCommand():
           if (Platform.isAndroid) {
+            _addLog('INFO', 'wifi', 'Starting Android Wi-Fi Direct Group Owner');
             try {
               final creds = await _radioMethod
                   .invokeMapMethod<String, dynamic>('startWifiHost');
@@ -345,7 +596,9 @@ class _MeshShellState extends State<MeshShell>
                   hostIp: creds['host_ip'] as String? ?? '192.168.49.1',
                 );
               }
-            } catch (_) {}
+            } catch (e) {
+              _addLog('ERROR', 'wifi', 'startWifiHost failed: $e');
+            }
           }
       }
     });
@@ -552,6 +805,137 @@ class _MeshShellState extends State<MeshShell>
       ),
     );
     ctrl.dispose();
+  }
+
+  void _openDebugLogsSheet() {
+    HapticFeedback.selectionClick();
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AetherPalette.surface,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: SizedBox(
+            height: MediaQuery.sizeOf(ctx).height * 0.72,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Verbose Debug Logs',
+                          style: TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () async {
+                          final header = _platformSummary.isEmpty
+                              ? 'Platform: ${Platform.operatingSystem}\n'
+                              : 'Platform: $_platformSummary\n';
+                          final body =
+                              _logs.map((e) => e.formatLine()).join('\n');
+                          await Clipboard.setData(
+                            ClipboardData(text: '$header$body'),
+                          );
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Copied verbose logs'),
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.copy_rounded, size: 16),
+                        label: const Text('Copy'),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          _logs.clear();
+                          _logVersion.value++;
+                        },
+                        child: const Text('Clear'),
+                      ),
+                    ],
+                  ),
+                  if (_platformSummary.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        _platformSummary,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          color: AetherPalette.bleTeal,
+                        ),
+                      ),
+                    ),
+                  Expanded(
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: AetherPalette.bg,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: AetherPalette.border),
+                      ),
+                      child: ValueListenableBuilder<int>(
+                        valueListenable: _logVersion,
+                        builder: (_, __, ___) {
+                          if (_logs.isEmpty) {
+                            return const Center(
+                              child: Text(
+                                'No logs captured yet',
+                                style: TextStyle(
+                                  color: AetherPalette.textMuted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            );
+                          }
+                          return ListView.builder(
+                            itemCount: _logs.length,
+                            itemBuilder: (_, idx) {
+                              final entry = _logs[_logs.length - 1 - idx];
+                              final color = switch (entry.level) {
+                                'ERROR' => Colors.redAccent,
+                                'WARN' => AetherPalette.wifiAmber,
+                                'INFO' => AetherPalette.textPrimary,
+                                _ => AetherPalette.textMuted,
+                              };
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 4),
+                                child: SelectableText(
+                                  entry.formatLine(),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontFamily: 'monospace',
+                                    color: color,
+                                  ),
+                                ),
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _openRadioSheet() {
@@ -762,7 +1146,29 @@ class _MeshShellState extends State<MeshShell>
                             if (ip.isEmpty) return;
                             HapticFeedback.selectionClick();
                             if (widget.autoBoot) {
-                              await connectManualPeer(addr: ip);
+                              try {
+                                await connectManualPeer(addr: ip);
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('Connected to $ip'),
+                                    ),
+                                  );
+                                }
+                              } catch (e) {
+                                _addLog(
+                                  'ERROR',
+                                  'lan',
+                                  'Manual join $ip failed: $e',
+                                );
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text('Join $ip failed: $e'),
+                                    ),
+                                  );
+                                }
+                              }
                             }
                             _manualIpCtrl.clear();
                             if (ctx.mounted) Navigator.pop(ctx);
@@ -788,6 +1194,14 @@ class _MeshShellState extends State<MeshShell>
                               fontSize: 12,
                             ),
                           ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            _openDebugLogsSheet();
+                          },
+                          icon: const Icon(Icons.terminal_rounded, size: 16),
+                          label: const Text('Debug Logs'),
                         ),
                       ],
                     ),
@@ -868,20 +1282,37 @@ class _MeshShellState extends State<MeshShell>
                     color: AetherPalette.bleTeal,
                   ),
                   const SizedBox(width: 12),
-                  const Expanded(
-                    child: Text(
-                      'Allow Bluetooth & Nearby Wi-Fi so AetherMesh can discover devices offline. No GPS data is collected.',
-                      style: TextStyle(fontSize: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Allow Bluetooth & Nearby Devices so AetherMesh can discover peers offline. No GPS data is collected.',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                        if (_permissionDetail != null) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            _permissionDetail!,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: AetherPalette.wifiAmber,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
-                  const SizedBox(width: 8),
+                  IconButton(
+                    tooltip: 'Verbose debug logs',
+                    onPressed: _openDebugLogsSheet,
+                    icon: const Icon(Icons.terminal_rounded, size: 18),
+                  ),
                   FilledButton.tonal(
-                    onPressed: () async {
-                      if (await _ensureMobilePermissions()) {
-                        await _startNativeMobileRadios();
-                      }
-                    },
-                    child: const Text('Allow'),
+                    onPressed: _handleAllowButtonPressed,
+                    child: Text(
+                      _permissionsPermanentlyDenied ? 'Settings' : 'Allow',
+                    ),
                   ),
                 ],
               ),

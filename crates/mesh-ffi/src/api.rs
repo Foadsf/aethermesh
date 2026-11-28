@@ -2,7 +2,7 @@ use crate::frb_generated::StreamSink;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use mesh_core::engine::{MeshEngine, MeshEvent, PowerMode, PrivacyProfile, TransportBackend};
-use mesh_core::lan_discovery::LanDiscovery;
+use mesh_core::lan_discovery::{local_lan_quic_addrs, LanDiscovery};
 use mesh_core::overlay::InboundOverlayPacket;
 use mesh_core::quic_plane::{InboundQuicPacket, QuicPlane};
 use mesh_core::storage::{load_or_create_identity, PeerBook, MAX_OVERLAY_PEERS};
@@ -74,6 +74,20 @@ pub enum UiEvent {
         message: String,
         destination: Option<String>,
     },
+    DebugLog {
+        level: String,
+        target: String,
+        message: String,
+    },
+}
+
+fn emit_log(ui_tx: &broadcast::Sender<UiEvent>, level: &str, target: &str, message: String) {
+    eprintln!("[aethermesh][{level}][{target}] {message}");
+    let _ = ui_tx.send(UiEvent::DebugLog {
+        level: level.to_string(),
+        target: target.to_string(),
+        message,
+    });
 }
 
 struct OverlaySlots {
@@ -304,6 +318,21 @@ pub async fn start_mesh(
     let quic = QuicPlane::bind_dual_stack(QUIC_PORT, quic_in_tx.clone())
         .or_else(|_| QuicPlane::bind_dual_stack(0, quic_in_tx))?;
     let active_quic_port = quic.local_addr().map(|a| a.port()).unwrap_or(QUIC_PORT);
+    let my_id_hex = hex_encode(&identity.node_id());
+    let local_addrs = local_lan_quic_addrs(active_quic_port);
+    emit_log(
+        &ui_tx,
+        "INFO",
+        "core",
+        format!(
+            "Mesh boot: id={}.. alias={} quic_port={} lan_addrs={:?} data_dir={}",
+            &my_id_hex[..12],
+            alias,
+            active_quic_port,
+            local_addrs,
+            data_dir
+        ),
+    );
 
     let overlays = Arc::new(RwLock::new(OverlaySlots {
         #[cfg(feature = "tor")]
@@ -361,9 +390,10 @@ pub async fn start_mesh(
     {
         let ble_eng = engine.clone();
         let ble_transport = transport.clone();
+        let ble_log_tx = ui_tx.clone();
         tokio::spawn(async move {
             let rt_handle = tokio::runtime::Handle::current();
-            if let Ok(handle) = mesh_transports::linux_ble::LinuxBleHandle::start(move |chunk| {
+            match mesh_transports::linux_ble::LinuxBleHandle::start(move |chunk| {
                 let eng = ble_eng.clone();
                 rt_handle.spawn(async move {
                     let _ = eng.ingest_ble_fragment(&chunk).await;
@@ -371,43 +401,117 @@ pub async fn start_mesh(
             })
             .await
             {
-                *ble_transport.linux_ble.write().await = Some(handle);
+                Ok(handle) => {
+                    emit_log(
+                        &ble_log_tx,
+                        "INFO",
+                        "linux_ble",
+                        "BlueZ dual-role GATT server + scanner started".into(),
+                    );
+                    *ble_transport.linux_ble.write().await = Some(handle);
+                }
+                Err(err) => {
+                    emit_log(
+                        &ble_log_tx,
+                        "WARN",
+                        "linux_ble",
+                        format!("BlueZ BLE unavailable (check bluetooth group/bluetoothd): {err}"),
+                    );
+                }
             }
         });
     }
 
     // 2. Feed inbound LAN + P2P QUIC packets directly into MeshEngine.
     let quic_eng = engine.clone();
+    let quic_log_tx = ui_tx.clone();
     tokio::spawn(async move {
         while let Some(pkt) = quic_in_rx.recv().await {
-            let _ = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await;
+            if let Err(err) = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
+                emit_log(
+                    &quic_log_tx,
+                    "WARN",
+                    "quic",
+                    format!("Rejected QUIC packet from {}: {err}", pkt.remote_addr),
+                );
+            }
         }
     });
 
     // 3. Feed inbound Tor + I2P overlay packets directly into MeshEngine.
     let ov_eng = engine.clone();
+    let ov_log_tx = ui_tx.clone();
     tokio::spawn(async move {
         while let Some(pkt) = overlay_in_rx.recv().await {
-            let _ = ov_eng.ingest_envelope(&pkt.raw, pkt.kind).await;
+            if let Err(err) = ov_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
+                emit_log(
+                    &ov_log_tx,
+                    "WARN",
+                    "overlay",
+                    format!("Rejected {:?} packet: {err}", pkt.kind),
+                );
+            }
         }
     });
 
     // 4. Start mDNS + UDP multicast/broadcast LAN discovery (router/modem/extender/AP/Ethernet).
     let (lan_tx, mut lan_rx) = mpsc::channel(64);
-    let lan_discovery = LanDiscovery::start(identity, alias, active_quic_port, lan_tx)
-        .await
-        .ok();
+    let lan_discovery = match LanDiscovery::start(identity, alias, active_quic_port, lan_tx).await {
+        Ok(d) => {
+            emit_log(
+                &ui_tx,
+                "INFO",
+                "lan",
+                format!("LAN discovery active (mDNS + UDP 41778 -> QUIC {active_quic_port})"),
+            );
+            Some(d)
+        }
+        Err(err) => {
+            emit_log(
+                &ui_tx,
+                "WARN",
+                "lan",
+                format!("LAN discovery failed to start: {err}"),
+            );
+            None
+        }
+    };
 
     let dial_quic = quic.clone();
     let dial_eng = engine.clone();
+    let dial_log_tx = ui_tx.clone();
     tokio::spawn(async move {
         while let Some(peer) = lan_rx.recv().await {
-            if dial_quic
+            emit_log(
+                &dial_log_tx,
+                "INFO",
+                "lan",
+                format!("Discovered LAN peer {} at {:?}", peer.alias, peer.addrs),
+            );
+            match dial_quic
                 .ensure_connected(peer.node_id, &peer.addrs, LinkKind::LanWifi)
                 .await
-                .is_ok()
             {
-                let _ = dial_eng.broadcast_beacon().await;
+                Ok(()) => {
+                    emit_log(
+                        &dial_log_tx,
+                        "INFO",
+                        "quic",
+                        format!("Connected LAN QUIC link to {}", peer.alias),
+                    );
+                    let _ = dial_eng.broadcast_beacon().await;
+                }
+                Err(err) => {
+                    emit_log(
+                        &dial_log_tx,
+                        "WARN",
+                        "quic",
+                        format!(
+                            "Failed LAN QUIC connect to {} ({:?}): {err}",
+                            peer.alias, peer.addrs
+                        ),
+                    );
+                }
             }
         }
     });
@@ -735,11 +839,32 @@ pub async fn connect_manual_peer(addr: String) -> Result<()> {
         format!("{trimmed}:{QUIC_PORT}").parse()?
     };
     if let Some(rt) = RUNTIME.get() {
+        emit_log(&rt.ui_tx, "INFO", "lan", format!("Manual dial to {sock}"));
         let temp_id = *blake3::hash(sock.to_string().as_bytes()).as_bytes();
-        rt.quic
+        match rt
+            .quic
             .ensure_connected(temp_id, &[sock], LinkKind::LanWifi)
-            .await?;
-        rt.engine.broadcast_beacon().await?;
+            .await
+        {
+            Ok(()) => {
+                emit_log(
+                    &rt.ui_tx,
+                    "INFO",
+                    "quic",
+                    format!("Manual QUIC link established to {sock}"),
+                );
+                rt.engine.broadcast_beacon().await?;
+            }
+            Err(err) => {
+                emit_log(
+                    &rt.ui_tx,
+                    "ERROR",
+                    "quic",
+                    format!("Manual QUIC dial to {sock} failed: {err}"),
+                );
+                return Err(err);
+            }
+        }
     }
     Ok(())
 }
