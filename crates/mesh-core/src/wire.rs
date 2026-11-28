@@ -333,8 +333,14 @@ pub fn fragment_for_ble(transfer_id: u32, raw: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct PendingBleTransfer {
+    total: u16,
+    parts: Vec<Option<Vec<u8>>>,
+    updated_at: Instant,
+}
+
 pub struct BleReassembler {
-    pending: HashMap<u32, (u16, Vec<Option<Vec<u8>>>, Instant)>,
+    pending: HashMap<u32, PendingBleTransfer>,
 }
 
 impl Default for BleReassembler {
@@ -357,25 +363,26 @@ impl BleReassembler {
         }
         // Evict stale partial transfers older than 20 seconds.
         self.pending
-            .retain(|_, (_, _, ts)| ts.elapsed().as_secs() < 20);
+            .retain(|_, tr| tr.updated_at.elapsed().as_secs() < 20);
 
-        let entry = self.pending.entry(frame.transfer_id).or_insert_with(|| {
-            (
-                frame.total,
-                vec![None; frame.total as usize],
-                Instant::now(),
-            )
-        });
-        if entry.0 != frame.total {
+        let entry = self
+            .pending
+            .entry(frame.transfer_id)
+            .or_insert_with(|| PendingBleTransfer {
+                total: frame.total,
+                parts: vec![None; frame.total as usize],
+                updated_at: Instant::now(),
+            });
+        if entry.total != frame.total {
             bail!("inconsistent BLE fragment total for transfer_id");
         }
-        entry.1[frame.seq as usize] = Some(frame.data);
-        entry.2 = Instant::now();
+        entry.parts[frame.seq as usize] = Some(frame.data);
+        entry.updated_at = Instant::now();
 
-        if entry.1.iter().all(Option::is_some) {
-            let (_, parts, _) = self.pending.remove(&frame.transfer_id).unwrap();
+        if entry.parts.iter().all(Option::is_some) {
+            let finished = self.pending.remove(&frame.transfer_id).unwrap();
             let mut full = Vec::new();
-            for p in parts.into_iter().flatten() {
+            for p in finished.parts.into_iter().flatten() {
                 full.extend_from_slice(&p);
             }
             return Ok(Some(full));

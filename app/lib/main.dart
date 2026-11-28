@@ -254,7 +254,8 @@ class _MeshShellState extends State<MeshShell>
       alias: _myAlias,
       dataDir: dataDir,
       wifiAware: Platform.isAndroid || Platform.isIOS,
-      wifiDirectGo: Platform.isAndroid || Platform.isWindows || Platform.isLinux,
+      wifiDirectGo:
+          Platform.isAndroid || Platform.isWindows || Platform.isLinux,
       enableTor: _torEnabled,
       enableGarlic: _i2pEnabled,
     ).listen((event) async {
@@ -1082,8 +1083,9 @@ class _MeshShellState extends State<MeshShell>
     final activeChannel = _activePeerId ?? 'nearby';
     final visible = _messages
         .where(
-          (m) =>
-              _activePeerId == null ? m.channel == 'nearby' : m.channel == activeChannel,
+          (m) => _activePeerId == null
+              ? m.channel == 'nearby'
+              : m.channel == activeChannel,
         )
         .toList();
 
@@ -1101,7 +1103,8 @@ class _MeshShellState extends State<MeshShell>
                           width: 68,
                           height: 68,
                           decoration: BoxDecoration(
-                            color: AetherPalette.bleTeal.withValues(alpha: 0.12),
+                            color:
+                                AetherPalette.bleTeal.withValues(alpha: 0.12),
                             shape: BoxShape.circle,
                           ),
                           child: const Icon(
@@ -1296,8 +1299,9 @@ class _PeerCard extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(18),
             border: Border.all(
-              color:
-                  selected ? accent.withValues(alpha: 0.6) : AetherPalette.border,
+              color: selected
+                  ? accent.withValues(alpha: 0.6)
+                  : AetherPalette.border,
             ),
           ),
           child: Row(
@@ -1377,7 +1381,8 @@ class _TouchOptionTile extends StatelessWidget {
             children: [
               Icon(
                 icon,
-                color: selected ? AetherPalette.bleTeal : AetherPalette.textMuted,
+                color:
+                    selected ? AetherPalette.bleTeal : AetherPalette.textMuted,
               ),
               const SizedBox(width: 14),
               Expanded(
