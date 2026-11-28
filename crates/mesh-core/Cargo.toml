@@ -30,6 +30,7 @@ tracing.workspace = true
 
 # Optional embedded Tor v3 overlay (Arti)
 arti-client = { workspace = true, optional = true }
+safelog = { workspace = true, optional = true }
 tor-cell = { workspace = true, optional = true }
 tor-hsservice = { workspace = true, optional = true }
 tor-rtcompat = { workspace = true, optional = true }
@@ -48,6 +49,6 @@ openssl = { version = "0.10", features = ["vendored"], optional = true }
 
 [features]
 default = ["tor", "i2p"]
-tor = ["dep:arti-client", "dep:tor-hsservice", "dep:tor-rtcompat", "dep:tor-cell"]
+tor = ["dep:arti-client", "dep:safelog", "dep:tor-hsservice", "dep:tor-rtcompat", "dep:tor-cell"]
 i2p = ["dep:emissary-core", "dep:emissary-util", "dep:yosemite", "dep:openssl"]
 wan-direct = ["dep:iroh"]

@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use arti_client::config::TorClientConfigBuilder;
 use arti_client::{DataStream, TorClient};
 use futures::StreamExt;
+use safelog::DisplayRedacted;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -67,6 +68,7 @@ impl TorOverlay {
         let onion_address = service
             .onion_address()
             .ok_or_else(|| anyhow!("failed to resolve v3 onion hostname"))?
+            .display_unredacted()
             .to_string();
 
         let overlay = Arc::new(Self {
