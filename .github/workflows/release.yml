@@ -503,8 +503,9 @@ jobs:
 
       - name: Build static libmesh_ffi.a for iOS arm64
         run: |
-          # Build with BLE + P2P Wi-Fi + LAN + I2P (arti-client's tor-memquota 0.48 pulls sysinfo 0.38.4 which lacks iOS proc_pidinfo guards)
-          cargo build -p mesh-ffi --release --target aarch64-apple-ios --no-default-features --features i2p
+          # Build with BLE + iOS 26 Wi-Fi Aware + Ephemeral SoftAP + LAN QUIC + Noise XX + DTN
+          # (upstream tor-memquota->sysinfo 0.38.4 and emissary-util->netdev 0.31.0 lack iOS libc guards)
+          cargo build -p mesh-ffi --release --target aarch64-apple-ios --no-default-features
           mkdir -p app/ios/Frameworks
           cp target/aarch64-apple-ios/release/libmesh_ffi.a app/ios/Frameworks/
 

@@ -62,15 +62,15 @@ aethermesh/
 
 Every `v*.*.*` Git tag builds and attests binaries for all major targets via GitHub Actions:
 
-| Platform & Arch | Output Artifact |
-|---|---|
-| Linux x86_64 (Mint, Ubuntu 22.04+, Debian 12+, Fedora, Arch) | `aethermesh-linux-x86_64.AppImage` (static FUSE3 `type2-runtime`, zstd, zero `libfuse2`) |
-| Linux ARM64 (Raspberry Pi OS, Radxa, Asahi) | `aethermesh-linux-aarch64.AppImage` |
-| Android (Universal + Split ABIs) | `aethermesh-android-universal.apk` + `arm64-v8a` / `armeabi-v7a` / `x86_64` |
-| Windows x86_64 | `aethermesh-windows-x86_64-portable.exe` + `.zip` |
-| Windows ARM64 | `aethermesh-windows-arm64-portable.exe` + `.zip` |
-| macOS Universal (Apple Silicon + Intel) | `aethermesh-macos-universal.dmg` |
-| iOS ARM64 (sideloadable) | `aethermesh-ios-arm64-unsigned.ipa` |
+| Platform & Arch | Output Artifact | Transports Bundled |
+|---|---|---|
+| Linux x86_64 (Mint, Ubuntu 22.04+, Debian 12+, Fedora, Arch) | `aethermesh-linux-x86_64.AppImage` (static FUSE3 `type2-runtime`, zstd, zero `libfuse2`) | BLE + P2P Wi-Fi + LAN + Tor v3 + I2P |
+| Linux ARM64 (Raspberry Pi OS, Radxa, Asahi) | `aethermesh-linux-aarch64.AppImage` | BLE + P2P Wi-Fi + LAN + Tor v3 + I2P |
+| Android (Universal + Split ABIs) | `aethermesh-android-universal.apk` + `arm64-v8a` / `armeabi-v7a` / `x86_64` | BLE + Wi-Fi Aware/Direct + LAN + Tor v3 + I2P *(64-bit)*; Tor v3 *(32-bit `armeabi-v7a`)* |
+| Windows x86_64 | `aethermesh-windows-x86_64-portable.exe` + `.zip` | P2P Wi-Fi Legacy AP + LAN + Tor v3 + I2P |
+| Windows ARM64 | `aethermesh-windows-arm64-portable.exe` + `.zip` | P2P Wi-Fi Legacy AP + LAN + Tor v3 + I2P |
+| macOS Universal (Apple Silicon + Intel) | `aethermesh-macos-universal.dmg` | BLE + LAN + Tor v3 + I2P |
+| iOS ARM64 (sideloadable) | `aethermesh-ios-arm64-unsigned.ipa` | BLE + iOS 26 Wi-Fi Aware + SoftAP + LAN *(embedded Tor/I2P pending upstream iOS `libc` fixes in `sysinfo`/`netdev`)* |
 
 ### Verifying Release Binaries
 
