@@ -75,4 +75,40 @@ for cmake_file in "$APP_DIR/linux/CMakeLists.txt" "$APP_DIR/windows/CMakeLists.t
   fi
 done
 
+# Register RadioBridge.swift inside generated iOS Runner.xcodeproj if present
+PBXPROJ="$APP_DIR/ios/Runner.xcodeproj/project.pbxproj"
+if [[ -f "$PBXPROJ" ]] && ! grep -q "RadioBridge.swift" "$PBXPROJ"; then
+  python3 - "$PBXPROJ" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text()
+build_id = "A7E400011234567890ABCDEF"
+file_id  = "A7E400021234567890ABCDEF"
+
+txt = txt.replace(
+    "/* Begin PBXBuildFile section */\n",
+    f"/* Begin PBXBuildFile section */\n\t\t{build_id} /* RadioBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {file_id} /* RadioBridge.swift */; }};\n",
+    1,
+)
+txt = txt.replace(
+    "/* Begin PBXFileReference section */\n",
+    f"/* Begin PBXFileReference section */\n\t\t{file_id} /* RadioBridge.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadioBridge.swift; sourceTree = \"<group>\"; }};\n",
+    1,
+)
+txt = re.sub(
+    r"([A-F0-9]{24} /\* AppDelegate\.swift \*/,)",
+    rf"\1\n\t\t\t\t{file_id} /* RadioBridge.swift */,",
+    txt,
+    count=1,
+)
+txt = re.sub(
+    r"([A-F0-9]{24} /\* AppDelegate\.swift in Sources \*/,)",
+    rf"\1\n\t\t\t\t{build_id} /* RadioBridge.swift in Sources */,",
+    txt,
+    count=1,
+)
+p.write_text(txt)
+PY
+fi
+
 echo "Bootstrapped Flutter platform(s): $PLATFORM"

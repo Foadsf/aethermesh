@@ -240,12 +240,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p app/android/app/src/main/jniLibs
+          # 64-bit Android ABIs: full stack (BLE + P2P Wi-Fi + LAN + Tor v3 + I2P)
           cargo ndk \
             -t arm64-v8a \
-            -t armeabi-v7a \
             -t x86_64 \
             -o app/android/app/src/main/jniLibs \
             build -p mesh-ffi --release
+          # 32-bit legacy armeabi-v7a: full local + Tor v3 (emissary-util 0.4 requires 64-bit usize)
+          cargo ndk \
+            -t armeabi-v7a \
+            -o app/android/app/src/main/jniLibs \
+            build -p mesh-ffi --release --no-default-features --features tor
 
       - name: Configure optional release signing keystore
         env:
@@ -383,7 +388,12 @@ jobs:
           Compress-Archive -Path "$bundle\*" -DestinationPath $zipOut -CompressionLevel Optimal -Force
 
           $exeOut = "dist\${env:BINARY_NAME}-windows-${{ matrix.arch }}-portable.exe"
-          & "target\release\win-monolith.exe" --pack "target\release\win-monolith.exe" $zipOut $exeOut
+          $proc = Start-Process -FilePath "target\release\win-monolith.exe" `
+            -ArgumentList @("--pack", "target\release\win-monolith.exe", $zipOut, $exeOut) `
+            -Wait -NoNewWindow -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "win-monolith packer failed with exit code $($proc.ExitCode)"
+          }
           Get-Item $exeOut, $zipOut
 
       - uses: actions/upload-artifact@v4
@@ -419,8 +429,8 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - name: Bootstrap macOS Flutter runner
-        run: ./scripts/bootstrap-flutter-platforms.sh macos
+      - name: Bootstrap macOS & iOS Flutter runners
+        run: ./scripts/bootstrap-flutter-platforms.sh macos,ios
 
       - name: Build universal libmesh_ffi.dylib (arm64 + x86_64)
         run: |
@@ -488,12 +498,13 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - name: Bootstrap iOS Flutter runner
-        run: ./scripts/bootstrap-flutter-platforms.sh ios
+      - name: Bootstrap iOS & macOS Flutter runners
+        run: ./scripts/bootstrap-flutter-platforms.sh ios,macos
 
       - name: Build static libmesh_ffi.a for iOS arm64
         run: |
-          cargo build -p mesh-ffi --release --target aarch64-apple-ios
+          # Build with BLE + P2P Wi-Fi + LAN + I2P (arti-client's tor-memquota 0.48 pulls sysinfo 0.38.4 which lacks iOS proc_pidinfo guards)
+          cargo build -p mesh-ffi --release --target aarch64-apple-ios --no-default-features --features i2p
           mkdir -p app/ios/Frameworks
           cp target/aarch64-apple-ios/release/libmesh_ffi.a app/ios/Frameworks/
 

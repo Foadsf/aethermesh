@@ -12,12 +12,17 @@ mkdir -p "$JNI_OUT" "$DIST_DIR"
 
 # 2. Cross-compile Rust core + FFI shared libraries for all Android ABIs
 cd "$ROOT_DIR"
+# 64-bit ABIs: full stack (BLE + P2P Wi-Fi + LAN + Tor v3 + I2P)
 cargo ndk \
   -t arm64-v8a \
-  -t armeabi-v7a \
   -t x86_64 \
   -o "$JNI_OUT" \
   build -p mesh-ffi --release
+# 32-bit legacy armeabi-v7a: full local + Tor v3 (emissary-util 0.4 requires 64-bit usize)
+cargo ndk \
+  -t armeabi-v7a \
+  -o "$JNI_OUT" \
+  build -p mesh-ffi --release --no-default-features --features tor
 
 # 3. Build both universal and per-ABI release APKs
 cd "$ROOT_DIR/app"

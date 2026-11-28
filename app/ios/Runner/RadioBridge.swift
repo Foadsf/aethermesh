@@ -145,11 +145,11 @@ final class RadioBridge: NSObject, CBCentralManagerDelegate, CBPeripheralManager
         }
     }
 
+    #if canImport(WiFiAware)
     /// True P2P Wi-Fi Tier 1 (iOS 26+): Native Wi-Fi Aware via NetworkBrowser.
     /// Requires `com.apple.developer.wifi-aware` entitlement + `_aethermesh._udp` in Info.plist.
     @available(iOS 26.0, macCatalyst 26.0, *)
     func startWifiAwareSubscriber(pairedDevices: [WAPairedDevice]) {
-        #if canImport(WiFiAware)
         guard let service = WASubscribableService.allServices["_aethermesh._udp"] else { return }
         let browser = NetworkBrowser(
             for: .wifiAware(.connecting(to: .selected(pairedDevices), from: service))
@@ -161,8 +161,8 @@ final class RadioBridge: NSObject, CBCentralManagerDelegate, CBPeripheralManager
                 }
             }
         }
-        #endif
     }
+    #endif
 
     /// True P2P Wi-Fi Tier 2 (All iOS versions): Ephemeral join to Android/Windows/Linux SoftAP.
     func joinEphemeralWifi(ssid: String, passphrase: String, completion: @escaping (Bool) -> Void) {
