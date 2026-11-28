@@ -36,9 +36,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux radio build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: Swatinem/rust-cache@v2
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -243,15 +248,23 @@ jobs:
             build -p mesh-ffi --release
 
       - name: Configure optional release signing keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_STORE_PASS: ${{ secrets.ANDROID_STORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > app/android/app/release.jks
-          cat > app/android/key.properties <<EOF
-          storePassword=${{ secrets.ANDROID_STORE_PASS }}
-          keyPassword=${{ secrets.ANDROID_KEY_PASS }}
-          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          if [[ -n "${ANDROID_KEYSTORE_B64:-}" ]]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > app/android/app/release.jks
+            cat > app/android/key.properties <<EOF
+          storePassword=${ANDROID_STORE_PASS}
+          keyPassword=${ANDROID_KEY_PASS}
+          keyAlias=${ANDROID_KEY_ALIAS}
           storeFile=release.jks
           EOF
+          else
+            echo "No Android release keystore configured; skipping signing setup."
+          fi
 
       - name: Build Universal & Per-ABI APKs
         working-directory: app
