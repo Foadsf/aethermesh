@@ -36,6 +36,10 @@ pub struct UiPeer {
 #[derive(Debug, Clone)]
 pub enum UiEvent {
     PeerUpdated(UiPeer),
+    /// A peer stopped beaconing and expired from the mesh; remove it from the UI.
+    PeerLost {
+        id_hex: String,
+    },
     Message {
         from_alias: String,
         from_id_hex: String,
@@ -142,6 +146,10 @@ impl TransportBackend for BridgeTransport {
 
     async fn connected_lan_peers(&self) -> Vec<(NodeId, SocketAddr)> {
         self.quic.connected_lan_peers().await
+    }
+
+    async fn forget_peer(&self, peer: NodeId) {
+        self.quic.forget_peer(peer).await;
     }
 
     async fn send_overlay_envelope(&self, peer: NodeId, raw: Vec<u8>) -> Result<()> {
@@ -481,38 +489,60 @@ pub async fn start_mesh(
     let dial_eng = engine.clone();
     let dial_log_tx = ui_tx.clone();
     tokio::spawn(async move {
+        // Peers whose dial is currently in flight, so repeated discovery of the same peer
+        // (mDNS + UDP multicast + broadcast every few seconds) never stacks up duplicate dials.
+        let in_flight: Arc<Mutex<std::collections::HashSet<NodeId>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
         while let Some(peer) = lan_rx.recv().await {
+            // Already linked: nothing to do and nothing worth logging.
+            if dial_quic
+                .has_healthy_link(peer.node_id, LinkKind::LanWifi)
+                .await
+            {
+                continue;
+            }
+            if !in_flight.lock().await.insert(peer.node_id) {
+                continue;
+            }
             emit_log(
                 &dial_log_tx,
                 "INFO",
                 "lan",
                 format!("Discovered LAN peer {} at {:?}", peer.alias, peer.addrs),
             );
-            match dial_quic
-                .ensure_connected(peer.node_id, &peer.addrs, LinkKind::LanWifi)
-                .await
-            {
-                Ok(()) => {
-                    emit_log(
-                        &dial_log_tx,
-                        "INFO",
-                        "quic",
-                        format!("Connected LAN QUIC link to {}", peer.alias),
-                    );
-                    let _ = dial_eng.broadcast_beacon().await;
+            let quic = dial_quic.clone();
+            let eng = dial_eng.clone();
+            let log_tx = dial_log_tx.clone();
+            let in_flight = in_flight.clone();
+            // One task per peer: a slow or dead address must not delay discovery of the others.
+            tokio::spawn(async move {
+                match quic
+                    .ensure_connected(peer.node_id, &peer.addrs, LinkKind::LanWifi)
+                    .await
+                {
+                    Ok(()) => {
+                        emit_log(
+                            &log_tx,
+                            "INFO",
+                            "quic",
+                            format!("Connected LAN QUIC link to {}", peer.alias),
+                        );
+                        let _ = eng.broadcast_beacon().await;
+                    }
+                    Err(err) => {
+                        emit_log(
+                            &log_tx,
+                            "WARN",
+                            "quic",
+                            format!(
+                                "Failed LAN QUIC connect to {} ({:?}): {err}",
+                                peer.alias, peer.addrs
+                            ),
+                        );
+                    }
                 }
-                Err(err) => {
-                    emit_log(
-                        &dial_log_tx,
-                        "WARN",
-                        "quic",
-                        format!(
-                            "Failed LAN QUIC connect to {} ({:?}): {err}",
-                            peer.alias, peer.addrs
-                        ),
-                    );
-                }
-            }
+                in_flight.lock().await.remove(&peer.node_id);
+            });
         }
     });
 
@@ -544,6 +574,8 @@ pub async fn start_mesh(
         loop {
             tick.tick().await;
             let _ = beacon_eng.broadcast_beacon().await;
+            // Evict peers that stopped beaconing so the UI and QUIC link table stay accurate.
+            let _ = beacon_eng.prune_stale_peers().await;
         }
     });
 
@@ -562,6 +594,9 @@ pub async fn start_mesh(
                             onion_address: p.overlay.onion_v3,
                             garlic_destination: p.overlay.i2p_dest,
                         }),
+                        MeshEvent::PeerLost(node_id) => UiEvent::PeerLost {
+                            id_hex: hex_encode(&node_id),
+                        },
                         MeshEvent::MessageReceived { from, alias, channel, text, link_kind } => {
                             UiEvent::Message {
                                 from_alias: alias,

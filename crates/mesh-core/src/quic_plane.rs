@@ -6,7 +6,17 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
+
+/// Upper bound for opening a stream and flushing one frame to a peer. A peer that vanished
+/// without closing its connection must never be able to stall sends to the other peers.
+const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Keep-alive pings keep healthy links open between 5 s beacons...
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// ...while a silent peer (crash, restart, walked away) is detected and its link closed quickly,
+/// instead of lingering for quinn's 30 s default and blocking reconnects.
+const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct InboundQuicPacket {
     pub raw: Vec<u8>,
@@ -99,13 +109,8 @@ impl QuicPlane {
         addrs: &[SocketAddr],
         kind: LinkKind,
     ) -> Result<()> {
-        {
-            let guard = self.conns.read().await;
-            if let Some(existing) = guard.get(&peer) {
-                if existing.conn.close_reason().is_none() && existing.kind >= kind {
-                    return Ok(());
-                }
-            }
+        if self.has_healthy_link(peer, kind).await {
+            return Ok(());
         }
         for &addr in addrs {
             if let Ok(connecting) =
@@ -139,6 +144,22 @@ impl QuicPlane {
         self.ensure_connected(peer, &[addr], kind).await
     }
 
+    /// True if a live link to `peer` of at least `min_kind` priority already exists.
+    pub async fn has_healthy_link(&self, peer: NodeId, min_kind: LinkKind) -> bool {
+        self.conns
+            .read()
+            .await
+            .get(&peer)
+            .is_some_and(|p| p.conn.close_reason().is_none() && p.kind >= min_kind)
+    }
+
+    /// Closes and forgets the link to a peer that expired or restarted under a new identity.
+    pub async fn forget_peer(&self, peer: NodeId) {
+        if let Some(p) = self.conns.write().await.remove(&peer) {
+            p.conn.close(0u32.into(), b"peer expired");
+        }
+    }
+
     pub async fn send_envelope(&self, peer: NodeId, raw: &[u8]) -> Result<()> {
         let conn = self
             .conns
@@ -149,13 +170,11 @@ impl QuicPlane {
             .map(|p| p.conn.clone())
             .ok_or_else(|| anyhow!("no active QUIC link for peer"))?;
 
-        let (mut send, _recv) = conn.open_bi().await?;
-        send.write_all(raw).await?;
-        send.finish()?;
-        Ok(())
+        write_frame_bounded(&conn, raw).await
     }
 
-    /// Broadcasts a relayed or room envelope to all live LAN + P2P QUIC peers.
+    /// Broadcasts a relayed or room envelope to all live LAN + P2P QUIC peers concurrently.
+    /// Each send is time-bounded; links that fail or time out are closed and dropped.
     pub async fn broadcast_envelope(&self, raw: &[u8], exclude: Option<NodeId>) {
         let targets: Vec<(NodeId, quinn::Connection)> = self
             .conns
@@ -166,23 +185,22 @@ impl QuicPlane {
             .map(|(id, p)| (*id, p.conn.clone()))
             .collect();
 
-        let mut dead = Vec::new();
-        for (id, conn) in targets {
-            let res = async {
-                let (mut send, _) = conn.open_bi().await?;
-                send.write_all(raw).await?;
-                send.finish()?;
-                Ok::<(), anyhow::Error>(())
-            }
+        let results =
+            futures::future::join_all(targets.into_iter().map(|(id, conn)| async move {
+                (id, write_frame_bounded(&conn, raw).await.is_err())
+            }))
             .await;
-            if res.is_err() {
-                dead.push(id);
-            }
-        }
+
+        let dead: Vec<NodeId> = results
+            .into_iter()
+            .filter_map(|(id, failed)| failed.then_some(id))
+            .collect();
         if !dead.is_empty() {
             let mut guard = self.conns.write().await;
             for id in dead {
-                guard.remove(&id);
+                if let Some(p) = guard.remove(&id) {
+                    p.conn.close(0u32.into(), b"send failed");
+                }
             }
         }
     }
@@ -198,6 +216,26 @@ impl QuicPlane {
     }
 }
 
+async fn write_frame(conn: &quinn::Connection, raw: &[u8]) -> Result<()> {
+    let (mut send, _recv) = conn.open_bi().await?;
+    send.write_all(raw).await?;
+    send.finish()?;
+    Ok(())
+}
+
+async fn write_frame_bounded(conn: &quinn::Connection, raw: &[u8]) -> Result<()> {
+    tokio::time::timeout(SEND_TIMEOUT, write_frame(conn, raw))
+        .await
+        .map_err(|_| anyhow!("QUIC send timed out"))?
+}
+
+fn link_transport_config() -> Result<Arc<quinn::TransportConfig>> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    transport.max_idle_timeout(Some(MAX_IDLE_TIMEOUT.try_into()?));
+    Ok(Arc::new(transport))
+}
+
 fn build_server_config() -> Result<ServerConfig> {
     let cert = rcgen::generate_simple_self_signed(vec!["aethermesh.local".into()])?;
     let cert_der = CertificateDer::from(cert.cert);
@@ -208,9 +246,11 @@ fn build_server_config() -> Result<ServerConfig> {
         .with_single_cert(vec![cert_der], key_der)?;
     server_crypto.alpn_protocols = vec![b"aethermesh/1".to_vec()];
 
-    Ok(ServerConfig::with_crypto(Arc::new(
+    let mut cfg = ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
-    )))
+    ));
+    cfg.transport_config(link_transport_config()?);
+    Ok(cfg)
 }
 
 fn build_client_config() -> Result<ClientConfig> {
@@ -221,9 +261,11 @@ fn build_client_config() -> Result<ClientConfig> {
         .with_custom_certificate_verifier(Arc::new(P2pSelfSignedVerifier))
         .with_no_client_auth();
     client_crypto.alpn_protocols = vec![b"aethermesh/1".to_vec()];
-    Ok(ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)?,
-    )))
+    let mut cfg = ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(
+        client_crypto,
+    )?));
+    cfg.transport_config(link_transport_config()?);
+    Ok(cfg)
 }
 
 /// Distinguishes P2P Wi-Fi Direct / SoftAP subnets (192.168.49.x / 192.168.137.x) and IPv6

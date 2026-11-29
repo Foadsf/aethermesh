@@ -16,6 +16,12 @@ use tokio::sync::{broadcast, Mutex};
 const MAX_DTN_BUNDLES: usize = 512;
 const SEEN_CACHE_CAP: usize = 8192;
 
+/// Beacons are broadcast every 5 s. A peer reachable over a local transport (BLE, LAN, P2P Wi-Fi)
+/// that has been silent for this long is considered gone and is evicted from the peer table.
+const LOCAL_PEER_TTL_MS: u64 = 30_000;
+/// Tor/I2P links have much higher and burstier latency, so their peers get a longer grace period.
+const OVERLAY_PEER_TTL_MS: u64 = 120_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerMode {
     Eco,      // Slow BLE scan interval, passive Wi-Fi only
@@ -46,6 +52,8 @@ pub struct PeerView {
 #[derive(Debug, Clone)]
 pub enum MeshEvent {
     PeerUpdated(PeerView),
+    /// A peer stopped beaconing and was evicted from the peer table.
+    PeerLost(NodeId),
     MessageReceived {
         from: NodeId,
         alias: String,
@@ -87,6 +95,8 @@ pub trait TransportBackend: Send + Sync {
     async fn broadcast_quic_envelope(&self, raw: Vec<u8>, exclude: Option<NodeId>);
     async fn connect_lan_peer(&self, peer: NodeId, addrs: Vec<SocketAddr>) -> Result<()>;
     async fn connected_lan_peers(&self) -> Vec<(NodeId, SocketAddr)>;
+    /// Drops any cached link state (e.g. a QUIC connection) for a peer that expired.
+    async fn forget_peer(&self, _peer: NodeId) {}
 
     async fn send_overlay_envelope(&self, peer: NodeId, raw: Vec<u8>) -> Result<()>;
     async fn broadcast_overlay_envelope(&self, raw: Vec<u8>, exclude: Option<NodeId>);
@@ -191,6 +201,45 @@ impl MeshEngine {
 
     pub async fn set_power_mode(&self, mode: PowerMode) -> Result<()> {
         self.transport.set_power_mode(mode).await
+    }
+
+    /// Evicts peers that stopped beaconing (see `LOCAL_PEER_TTL_MS` / `OVERLAY_PEER_TTL_MS`),
+    /// drops their cached transport links, and notifies subscribers. Call once per beacon tick.
+    /// Returns the evicted node ids.
+    pub async fn prune_stale_peers(&self) -> Vec<NodeId> {
+        self.prune_stale_peers_at(now_ms()).await
+    }
+
+    async fn prune_stale_peers_at(&self, now: u64) -> Vec<NodeId> {
+        let (lost, status) = {
+            let mut st = self.state.lock().await;
+            let lost: Vec<NodeId> = st
+                .peers
+                .values()
+                .filter(|p| {
+                    let ttl = if p.link_kind.is_anonymous_overlay() {
+                        OVERLAY_PEER_TTL_MS
+                    } else {
+                        LOCAL_PEER_TTL_MS
+                    };
+                    now.saturating_sub(p.last_seen_ms) > ttl
+                })
+                .map(|p| p.node_id)
+                .collect();
+            if lost.is_empty() {
+                return lost;
+            }
+            for id in &lost {
+                st.peers.remove(id);
+            }
+            (lost, compute_status(&st))
+        };
+        for id in &lost {
+            self.transport.forget_peer(*id).await;
+            let _ = self.events_tx.send(MeshEvent::PeerLost(*id));
+        }
+        let _ = self.events_tx.send(status);
+        lost
     }
 
     pub async fn resolve_peer_by_hex_prefix(&self, hex_prefix: &str) -> Option<NodeId> {
@@ -320,8 +369,11 @@ impl MeshEngine {
                         .await;
                 }
                 if !via_link.is_anonymous_overlay() {
+                    // A peer's PEX list can contain our own address (e.g. after we restarted
+                    // with a new identity on the same IP:port); never dial ourselves.
+                    let own_addrs = local_lan_quic_addrs(self.state.lock().await.quic_port);
                     for (pex_id, pex_addr) in known_lan_peers {
-                        if *pex_id != my_id {
+                        if *pex_id != my_id && !own_addrs.contains(pex_addr) {
                             let _ = self
                                 .transport
                                 .connect_lan_peer(*pex_id, vec![*pex_addr])
@@ -794,6 +846,7 @@ mod tests {
         ble_out: StdMutex<Vec<Vec<u8>>>,
         quic_out: StdMutex<Vec<Vec<u8>>>,
         overlay_out: StdMutex<Vec<Vec<u8>>>,
+        forgotten: StdMutex<Vec<NodeId>>,
         local_overlay: OverlayEndpoints,
     }
 
@@ -803,6 +856,7 @@ mod tests {
                 ble_out: StdMutex::new(Vec::new()),
                 quic_out: StdMutex::new(Vec::new()),
                 overlay_out: StdMutex::new(Vec::new()),
+                forgotten: StdMutex::new(Vec::new()),
                 local_overlay,
             })
         }
@@ -833,6 +887,9 @@ mod tests {
         }
         async fn connected_lan_peers(&self) -> Vec<(NodeId, SocketAddr)> {
             vec![([9u8; 32], "192.168.1.50:41777".parse().unwrap())]
+        }
+        async fn forget_peer(&self, peer: NodeId) {
+            self.forgotten.lock().unwrap().push(peer);
         }
         async fn send_overlay_envelope(&self, _peer: NodeId, _raw: Vec<u8>) -> Result<()> {
             anyhow::bail!("no direct overlay")
@@ -1076,5 +1133,95 @@ mod tests {
             !escalated,
             "SoftAP escalation must be suppressed when peer is already on LanWifi"
         );
+    }
+
+    /// Builds an engine pair where `b`'s beacon has been ingested by `a` over `link`.
+    async fn engine_pair_with_beacon(
+        link: LinkKind,
+    ) -> (
+        MeshEngine,
+        Arc<SimTransport>,
+        NodeId,
+        broadcast::Receiver<MeshEvent>,
+    ) {
+        let ta = SimTransport::new(OverlayEndpoints::default());
+        let tb = SimTransport::new(OverlayEndpoints::default());
+        let a = MeshEngine::new(
+            "alice".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            ta.clone(),
+        );
+        let b = MeshEngine::new(
+            "bob".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            tb.clone(),
+        );
+        let b_id = b.node_id().await;
+        let a_rx = a.subscribe();
+        b.broadcast_beacon().await.unwrap();
+        let beacon = tb.drain_ble().remove(0);
+        a.ingest_envelope(&beacon, link).await.unwrap();
+        (a, ta, b_id, a_rx)
+    }
+
+    #[tokio::test]
+    async fn stale_local_peers_are_evicted_and_their_links_dropped() {
+        let (a, ta, b_id, mut a_rx) = engine_pair_with_beacon(LinkKind::LanWifi).await;
+        assert!(matches!(
+            a_rx.recv().await.unwrap(),
+            MeshEvent::PeerUpdated(_)
+        ));
+        assert!(matches!(
+            a_rx.recv().await.unwrap(),
+            MeshEvent::StatusChanged {
+                nearby_peers: 1,
+                ..
+            }
+        ));
+
+        // A freshly seen peer, and one just inside the TTL, are kept.
+        assert!(a.prune_stale_peers_at(now_ms()).await.is_empty());
+        assert!(a
+            .prune_stale_peers_at(now_ms() + LOCAL_PEER_TTL_MS - 1_000)
+            .await
+            .is_empty());
+        assert!(ta.forgotten.lock().unwrap().is_empty());
+
+        // Past the TTL it is evicted, its transport link is dropped and the UI is told.
+        let lost = a
+            .prune_stale_peers_at(now_ms() + LOCAL_PEER_TTL_MS + 1_000)
+            .await;
+        assert_eq!(lost, vec![b_id]);
+        assert_eq!(ta.forgotten.lock().unwrap().as_slice(), &[b_id]);
+        match a_rx.recv().await.unwrap() {
+            MeshEvent::PeerLost(id) => assert_eq!(id, b_id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match a_rx.recv().await.unwrap() {
+            MeshEvent::StatusChanged { nearby_peers, .. } => assert_eq!(nearby_peers, 0),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Evicting again is a no-op and emits nothing.
+        assert!(a
+            .prune_stale_peers_at(now_ms() + 10 * LOCAL_PEER_TTL_MS)
+            .await
+            .is_empty());
+        assert!(a_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn overlay_peers_get_a_longer_grace_period() {
+        let (a, _ta, b_id, _rx) = engine_pair_with_beacon(LinkKind::TorOnion).await;
+        assert!(a
+            .prune_stale_peers_at(now_ms() + LOCAL_PEER_TTL_MS + 1_000)
+            .await
+            .is_empty());
+        let lost = a
+            .prune_stale_peers_at(now_ms() + OVERLAY_PEER_TTL_MS + 1_000)
+            .await;
+        assert_eq!(lost, vec![b_id]);
     }
 }

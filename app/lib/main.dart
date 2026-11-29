@@ -296,6 +296,22 @@ class _MeshShellState extends State<MeshShell>
     _logVersion.value++;
   }
 
+  /// Keeps the human-readable alias stable across launches. It used to be re-rolled from the
+  /// clock on every start, so one persistent identity appeared under a new name after each restart.
+  String _loadOrCreateAlias(String dataDir) {
+    try {
+      final file = File('$dataDir/alias.txt');
+      if (file.existsSync()) {
+        final saved = file.readAsStringSync().trim();
+        if (saved.isNotEmpty) return saved;
+      }
+      file.writeAsStringSync(_myAlias);
+    } catch (e) {
+      _addLog('WARN', 'ui', 'Could not persist alias: $e');
+    }
+    return _myAlias;
+  }
+
   Future<String> _resolveDataDir() async {
     if (Platform.isLinux) {
       final xdg = Platform.environment['XDG_DATA_HOME'];
@@ -478,6 +494,10 @@ class _MeshShellState extends State<MeshShell>
     }
 
     final dataDir = await _resolveDataDir();
+    final alias = _loadOrCreateAlias(dataDir);
+    if (alias != _myAlias && mounted) {
+      setState(() => _myAlias = alias);
+    }
     _addLog('INFO', 'core', 'Starting Rust MeshEngine (dataDir=$dataDir)');
     _meshSub = startMesh(
       alias: _myAlias,
@@ -497,6 +517,14 @@ class _MeshShellState extends State<MeshShell>
             'Peer updated: ${field0.alias} (tier=${field0.linkTier})',
           );
           setState(() => _peers[field0.idHex] = field0);
+        case UiEvent_PeerLost(:final idHex):
+          final gone = _peers[idHex];
+          _addLog(
+            'INFO',
+            'mesh',
+            'Peer lost: ${gone?.alias ?? idHex.substring(0, 8)}',
+          );
+          setState(() => _peers.remove(idHex));
         case UiEvent_Message(
             :final fromAlias,
             :final channel,
