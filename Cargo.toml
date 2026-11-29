@@ -61,3 +61,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = "z"
+
+# rdrand 0.9.0 detects the aarch64 hardware RNG on Linux/Android by executing
+# `mrs ID_AA64ISAR0_EL1` from user space, which raises SIGILL on kernels older than 4.11
+# (e.g. Galaxy Note 8 / LineageOS 4.4 kernel). It is pulled in by tor-llcrypto's CautiousRng and
+# crashed the app as soon as Tor/Arti started. The vendored copy uses getauxval(AT_HWCAP2) instead.
+# Remove this patch once upstream nagisa/rust_rdrand ships an equivalent fix.
+[patch.crates-io]
+rdrand = { path = "vendor/rdrand" }
