@@ -484,6 +484,11 @@ impl MeshEngine {
             } => {
                 let (text, alias) = {
                     let mut st = self.state.lock().await;
+                    // Our own broadcast can come back through store-and-forward after a restart
+                    // (the in-memory dedup cache starts empty); it is not an incoming message.
+                    if env.sender == st.crypto.identity.node_id() {
+                        return Ok(());
+                    }
                     let plain = if env.recipient.is_some() {
                         st.crypto.decrypt_from(&env.sender, ciphertext)?
                     } else {
@@ -1223,5 +1228,29 @@ mod tests {
             .prune_stale_peers_at(now_ms() + OVERLAY_PEER_TTL_MS + 1_000)
             .await;
         assert_eq!(lost, vec![b_id]);
+    }
+
+    #[tokio::test]
+    async fn own_messages_echoed_back_after_restart_are_not_shown_as_incoming() {
+        let ta = SimTransport::new(OverlayEndpoints::default());
+        let identity = Arc::new(NodeIdentity::generate().unwrap());
+        let a = MeshEngine::new("alice".into(), default_caps(), identity.clone(), ta.clone());
+        a.send_text(None, "nearby".into(), "my own words".into())
+            .await
+            .unwrap();
+        let raw = ta.drain_ble().remove(0);
+
+        // A restart keeps the identity but loses the in-memory dedup cache; a peer's
+        // store-and-forward then hands our own message back to us.
+        let restarted = MeshEngine::new("alice".into(), default_caps(), identity, ta.clone());
+        let mut rx = restarted.subscribe();
+        restarted
+            .ingest_envelope(&raw, LinkKind::LanWifi)
+            .await
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "own message must not be re-displayed"
+        );
     }
 }
