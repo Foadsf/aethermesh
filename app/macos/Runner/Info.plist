@@ -22,8 +22,10 @@
     <string>$(FLUTTER_BUILD_NUMBER)</string>
     <key>LSMinimumSystemVersion</key>
     <string>$(MACOSX_DEPLOYMENT_TARGET)</string>
-    <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>AetherMesh uses Bluetooth Low Energy to discover nearby peers and relay encrypted mesh messages offline.</string>
+    <!-- AP-23: macOS has no radio bridge (no BLE transport), so the
+         Bluetooth usage description was removed rather than claiming a
+         capability the app does not have. LAN discovery (Bonjour + local
+         network) still works on macOS and keeps its entries. -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>AetherMesh discovers nearby peers over your local Wi-Fi or Ethernet network without using the internet.</string>
     <key>NSBonjourServices</key>

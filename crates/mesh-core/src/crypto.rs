@@ -4,11 +4,16 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use snow::{Builder, HandshakeState, TransportState};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 const NOISE_HANDSHAKE_BUF: usize = 2048;
+
+/// Maximum concurrent Noise sessions (CR-08). Any peer can mint cheap Ed25519
+/// identities and handshake-flood; the oldest session is evicted when full.
+pub const MAX_NOISE_SESSIONS: usize = 1024;
 
 pub struct NodeIdentity {
     signing_key: SigningKey,
@@ -17,14 +22,30 @@ pub struct NodeIdentity {
 
 impl NodeIdentity {
     pub fn generate() -> Result<Self> {
-        let mut ed_secret = [0u8; 32];
-        OsRng.fill_bytes(&mut ed_secret);
+        // CR-12: the Ed25519 secret is zeroized when this buffer drops.
+        let mut ed_secret = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *ed_secret);
         let signing_key = SigningKey::from_bytes(&ed_secret);
         let noise_static = Builder::new(NOISE_PATTERN.parse()?).generate_keypair()?;
         Ok(Self {
             signing_key,
             noise_static,
         })
+    }
+
+    /// Validates a loaded identity (CR-11): Noise keys must be 32 bytes each
+    /// and must actually build Noise initiator/responder states.
+    pub fn validate(&self) -> Result<()> {
+        if self.noise_static.private.len() != 32 || self.noise_static.public.len() != 32 {
+            bail!("invalid Noise static key length");
+        }
+        Builder::new(NOISE_PATTERN.parse()?)
+            .local_private_key(self.noise_private())?
+            .build_initiator()?;
+        Builder::new(NOISE_PATTERN.parse()?)
+            .local_private_key(self.noise_private())?
+            .build_responder()?;
+        Ok(())
     }
 
     pub fn from_secret_bytes(ed_secret: [u8; 32], noise_priv: Vec<u8>, noise_pub: Vec<u8>) -> Self {
@@ -81,6 +102,20 @@ impl NodeIdentity {
     }
 }
 
+// CR-12: private key material is zeroized when the identity drops instead of
+// lingering in heap memory after use. Note ed25519-dalek 3 implements
+// `ZeroizeOnDrop` (not `Zeroize`) for `SigningKey`: replacing the key drops
+// the live one, and its `Drop` impl zeroizes the secret.
+impl Zeroize for NodeIdentity {
+    fn zeroize(&mut self) {
+        self.signing_key = SigningKey::from_bytes(&[0u8; 32]);
+        self.noise_static.private.zeroize();
+        self.noise_static.public.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for NodeIdentity {}
+
 pub enum PeerSession {
     Handshaking(Box<HandshakeState>),
     Established(Box<TransportState>),
@@ -89,6 +124,8 @@ pub enum PeerSession {
 pub struct CryptoManager {
     pub identity: Arc<NodeIdentity>,
     sessions: HashMap<NodeId, PeerSession>,
+    /// Insertion order of `sessions`, for oldest-first eviction at the cap.
+    session_order: VecDeque<NodeId>,
 }
 
 impl CryptoManager {
@@ -96,7 +133,27 @@ impl CryptoManager {
         Self {
             identity,
             sessions: HashMap::new(),
+            session_order: VecDeque::new(),
         }
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Inserts a session, evicting the oldest one when at `MAX_NOISE_SESSIONS`
+    /// (CR-08). Re-inserting an existing peer keeps its original order slot.
+    fn insert_session(&mut self, peer: NodeId, session: PeerSession) {
+        // Keep `session_order` in sync: a peer re-inserted (e.g. after a
+        // failed handshake read in process_handshake) moves to the back.
+        self.session_order.retain(|p| *p != peer);
+        if self.sessions.len() >= MAX_NOISE_SESSIONS && !self.sessions.contains_key(&peer) {
+            if let Some(oldest) = self.session_order.pop_front() {
+                self.sessions.remove(&oldest);
+            }
+        }
+        self.session_order.push_back(peer);
+        self.sessions.insert(peer, session);
     }
 
     /// Deterministic initiator rule prevents dual-initiator race conditions.
@@ -119,8 +176,7 @@ impl CryptoManager {
         let mut buf = vec![0u8; NOISE_HANDSHAKE_BUF];
         let len = hs.write_message(&[], &mut buf)?;
         buf.truncate(len);
-        self.sessions
-            .insert(peer, PeerSession::Handshaking(Box::new(hs)));
+        self.insert_session(peer, PeerSession::Handshaking(Box::new(hs)));
         Ok(buf)
     }
 
@@ -129,37 +185,53 @@ impl CryptoManager {
             let hs = Builder::new(NOISE_PATTERN.parse()?)
                 .local_private_key(self.identity.noise_private())?
                 .build_responder()?;
-            self.sessions
-                .insert(peer, PeerSession::Handshaking(Box::new(hs)));
+            self.insert_session(peer, PeerSession::Handshaking(Box::new(hs)));
         }
 
         let session = self.sessions.remove(&peer).unwrap();
         let mut hs = match session {
             PeerSession::Handshaking(h) => h,
             PeerSession::Established(t) => {
-                self.sessions.insert(peer, PeerSession::Established(t));
+                self.insert_session(peer, PeerSession::Established(t));
                 return Ok(None);
             }
         };
 
+        // CR-13: a failed read/write must NOT destroy the in-progress session;
+        // re-insert the Handshaking state so the handshake can be retried.
         let mut read_buf = vec![0u8; NOISE_HANDSHAKE_BUF];
-        hs.read_message(incoming, &mut read_buf)?;
+        if let Err(e) = hs.read_message(incoming, &mut read_buf) {
+            self.insert_session(peer, PeerSession::Handshaking(hs));
+            return Err(e.into());
+        }
 
         let reply = if !hs.is_handshake_finished() {
             let mut out = vec![0u8; NOISE_HANDSHAKE_BUF];
-            let len = hs.write_message(&[], &mut out)?;
-            out.truncate(len);
-            Some(out)
+            match hs.write_message(&[], &mut out) {
+                Ok(len) => {
+                    out.truncate(len);
+                    Some(out)
+                }
+                Err(e) => {
+                    self.insert_session(peer, PeerSession::Handshaking(hs));
+                    return Err(e.into());
+                }
+            }
         } else {
             None
         };
 
         if hs.is_handshake_finished() {
-            let transport = hs.into_transport_mode()?;
-            self.sessions
-                .insert(peer, PeerSession::Established(Box::new(transport)));
+            let transport = match hs.into_transport_mode() {
+                Ok(t) => t,
+                Err(e) => {
+                    // into_transport_mode consumes `hs`; nothing to restore.
+                    return Err(e.into());
+                }
+            };
+            self.insert_session(peer, PeerSession::Established(Box::new(transport)));
         } else {
-            self.sessions.insert(peer, PeerSession::Handshaking(hs));
+            self.insert_session(peer, PeerSession::Handshaking(hs));
         }
 
         Ok(reply)

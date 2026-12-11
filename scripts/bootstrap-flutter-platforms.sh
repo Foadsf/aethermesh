@@ -79,35 +79,64 @@ done
 PBXPROJ="$APP_DIR/ios/Runner.xcodeproj/project.pbxproj"
 if [[ -f "$PBXPROJ" ]] && ! grep -q "RadioBridge.swift" "$PBXPROJ"; then
   python3 - "$PBXPROJ" <<'PY'
-import pathlib, re, sys
+import pathlib, re, secrets, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text()
-build_id = "A7E400011234567890ABCDEF"
-file_id  = "A7E400021234567890ABCDEF"
 
-txt = txt.replace(
+def random_object_id():
+    """AP-24: a random 24-hex-char Xcode object ID that does not already
+    occur in the project (the old code used two fixed constants that could
+    collide with an ID in a regenerated project)."""
+    while True:
+        candidate = secrets.token_hex(12).upper()
+        if candidate not in txt:
+            return candidate
+
+build_id = random_object_id()
+file_id = random_object_id()
+
+def must_replace(old, new, what):
+    """AP-24: every pbxproj edit must actually change the text. The old code
+    wrote the file unconditionally, so a Flutter format change could leave a
+    half-edited project behind with no diagnostic."""
+    global txt
+    if old not in txt:
+        print(f"error: pbxproj edit failed: {what}: pattern not found in {p}", file=sys.stderr)
+        sys.exit(1)
+    txt = txt.replace(old, new, 1)
+
+must_replace(
     "/* Begin PBXBuildFile section */\n",
     f"/* Begin PBXBuildFile section */\n\t\t{build_id} /* RadioBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {file_id} /* RadioBridge.swift */; }};\n",
-    1,
+    "PBXBuildFile entry for RadioBridge.swift",
 )
-txt = txt.replace(
+must_replace(
     "/* Begin PBXFileReference section */\n",
     f"/* Begin PBXFileReference section */\n\t\t{file_id} /* RadioBridge.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadioBridge.swift; sourceTree = \"<group>\"; }};\n",
-    1,
+    "PBXFileReference entry for RadioBridge.swift",
 )
-txt = re.sub(
+
+def must_resub(pattern, repl, what):
+    global txt
+    new_txt, n = re.subn(pattern, repl, txt, count=1)
+    if n == 0:
+        print(f"error: pbxproj edit failed: {what}: pattern not found in {p}", file=sys.stderr)
+        sys.exit(1)
+    txt = new_txt
+
+must_resub(
     r"([A-F0-9]{24} /\* AppDelegate\.swift \*/,)",
     rf"\1\n\t\t\t\t{file_id} /* RadioBridge.swift */,",
-    txt,
-    count=1,
+    "Runner group child for RadioBridge.swift",
 )
-txt = re.sub(
+must_resub(
     r"([A-F0-9]{24} /\* AppDelegate\.swift in Sources \*/,)",
     rf"\1\n\t\t\t\t{build_id} /* RadioBridge.swift in Sources */,",
-    txt,
-    count=1,
+    "Sources build phase entry for RadioBridge.swift",
 )
 p.write_text(txt)
+print("Registered RadioBridge.swift in project.pbxproj (build id "
+      f"{build_id}, file id {file_id})")
 PY
 fi
 

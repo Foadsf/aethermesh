@@ -13,6 +13,11 @@ Thank you for contributing to AetherMesh.
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   # Also test the iOS `--no-default-features` configuration (and each
+   # feature combination) — CI has a matrix job for this; Cargo.lock is
+   # committed, so keep it up to date (`cargo update` / `cargo metadata`)
+   # and never re-add it to `.gitignore`.
+   cargo test -p mesh-ffi --no-default-features
    ```
 3. Run Flutter formatting, static analysis, and widget tests:
    ```bash

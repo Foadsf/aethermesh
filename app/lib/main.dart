@@ -33,12 +33,18 @@ class AetherPalette {
   static const lanSky = Color(0xFF38BDF8);
   static const torAmethyst = Color(0xFFA855F7);
   static const i2pIndigo = Color(0xFF818CF8);
+  static const wanDirect = Color(0xFF4ADE80);
   static const textPrimary = Color(0xFFF1F5F9);
   static const textMuted = Color(0xFF8B9BB0);
 }
 
-/// Maps transport tier (0=BLE, 1=P2P Wi-Fi, 2=LAN, 3=Tor, 4=I2P) to visual badge metadata.
+/// Maps transport tier (0=BLE, 1=P2P Wi-Fi, 2=LAN, 3=Tor, 4=I2P, 5=WAN Direct) to visual badge metadata.
 (Color, IconData, String) linkVisualForTier(int tier) => switch (tier) {
+      5 => (
+          AetherPalette.wanDirect,
+          Icons.public_rounded,
+          'WAN Direct · Internet',
+        ),
       4 => (
           AetherPalette.i2pIndigo,
           Icons.layers_rounded,
@@ -168,6 +174,28 @@ class AetherMeshApp extends StatelessWidget {
   }
 }
 
+/// AP-01: pure routing predicate for the chat pane, unit-testable without a
+/// live mesh stream. Incoming DMs carry the *recipient's* (our) id as their
+/// channel, so they must be routed by the sender id, not the channel:
+/// - Nearby Mesh room (`activePeerId == null`): only `channel == 'nearby'`.
+/// - DM thread for peer P: incoming messages whose `senderId == P`, plus our
+///   own messages sent on channel P.
+bool chatMessageVisible({
+  required String? senderId,
+  required String channel,
+  required bool isMe,
+  required String? activePeerId,
+}) {
+  if (activePeerId == null) return channel == 'nearby';
+  if (senderId == activePeerId) return true;
+  return isMe && channel == activePeerId;
+}
+
+/// AP-32: pure helper for the PeerLost case — losing the selected peer
+/// returns the user to the Nearby Mesh room instead of a stale DM thread.
+String? activePeerAfterLoss(String? activePeerId, String lostIdHex) =>
+    activePeerId == lostIdHex ? null : activePeerId;
+
 class _ChatItem {
   final String from;
   final String channel;
@@ -175,6 +203,11 @@ class _ChatItem {
   final int linkTier;
   final DateTime at;
   final bool isMe;
+  /// AP-01: sender's node id (from `from_id_hex`) for incoming messages;
+  /// null for our own messages. The DM pane filters on this, not `channel`.
+  final String? senderId;
+  /// AP-27: true when the send failed and the message was never delivered.
+  final bool failed;
 
   const _ChatItem({
     required this.from,
@@ -183,7 +216,20 @@ class _ChatItem {
     required this.linkTier,
     required this.at,
     required this.isMe,
+    this.senderId,
+    this.failed = false,
   });
+
+  _ChatItem copyWith({bool? failed}) => _ChatItem(
+        from: from,
+        channel: channel,
+        text: text,
+        linkTier: linkTier,
+        at: at,
+        isMe: isMe,
+        senderId: senderId,
+        failed: failed ?? this.failed,
+      );
 }
 
 class MeshShell extends StatefulWidget {
@@ -228,6 +274,14 @@ class _MeshShellState extends State<MeshShell>
   bool _needsRadioPermissions = false;
   bool _permissionsPermanentlyDenied = false;
   String? _permissionDetail;
+  /// AP-07/AP-28: persistent radio-start failure (e.g. Bluetooth off at
+  /// boot, foreground-service start refused). Shown with a Retry action and
+  /// retried when the app returns to the foreground.
+  String? _radioFailure;
+  /// AP-19: the Rust mesh stream errored or closed; the UI must say so and
+  /// offer a re-boot instead of silently showing stale state.
+  bool _meshStopped = false;
+  String? _meshStopReason;
   int _androidSdkInt = 31;
   String _platformSummary = '';
 
@@ -256,7 +310,7 @@ class _MeshShellState extends State<MeshShell>
     if (state == AppLifecycleState.resumed &&
         widget.autoBoot &&
         Platform.isAndroid &&
-        _needsRadioPermissions) {
+        (_needsRadioPermissions || _radioFailure != null)) {
       _addLog('INFO', 'perms', 'App resumed; re-checking Android permissions');
       unawaited(_recheckPermissionsAfterResume());
     }
@@ -274,6 +328,11 @@ class _MeshShellState extends State<MeshShell>
     WidgetsBinding.instance.removeObserver(this);
     _radioSub?.cancel();
     _meshSub?.cancel();
+    // AP-02: stop the Rust runtime on teardown so its beacon/QUIC/overlay
+    // tasks do not outlive the shell. Errors (e.g. never started) are ignored.
+    if (widget.autoBoot) {
+      unawaited(stopMesh().catchError((_) {}));
+    }
     _pulseCtrl.dispose();
     _msgController.dispose();
     _manualIpCtrl.dispose();
@@ -458,11 +517,37 @@ class _MeshShellState extends State<MeshShell>
     try {
       final res = await _radioMethod.invokeMethod<dynamic>('startBle');
       _addLog('INFO', 'radio', 'Native startBle result: $res');
-      if (mounted) {
+      // AP-07: the native side returns {multicastOk, bleOk, awareOk,
+      // relayServiceOk, errors} — read it instead of assuming success.
+      // Bluetooth-off-at-boot used to clear the banner and never retry.
+      final resultMap = res is Map ? res : null;
+      final bleOk = resultMap?['bleOk'] == true;
+      final relayOk = resultMap?['relayServiceOk'] != false;
+      final errors = (resultMap?['errors'] as List?)
+              ?.map((e) => e.toString())
+              .toList() ??
+          const <String>[];
+      final relayError = resultMap?['relayServiceError'] as String?;
+      if (!mounted) return;
+      if (bleOk && relayOk) {
         setState(() {
           _needsRadioPermissions = false;
           _permissionsPermanentlyDenied = false;
           _permissionDetail = null;
+          _radioFailure = null;
+        });
+      } else {
+        // AP-28: a foreground-service start failure is surfaced here too,
+        // and retried on foreground return via _radioFailure.
+        final detail = [
+          if (!bleOk) 'Bluetooth radio did not start',
+          if (!relayOk)
+            'foreground relay service failed to start${relayError == null ? '' : ': $relayError'}',
+          ...errors,
+        ].join('; ');
+        _addLog('ERROR', 'radio', 'Native radio start failed: $detail');
+        setState(() {
+          _radioFailure = '$detail — tap Retry to start the radios.';
         });
       }
     } catch (e) {
@@ -471,12 +556,28 @@ class _MeshShellState extends State<MeshShell>
         setState(() {
           _needsRadioPermissions = true;
           _permissionDetail = 'Radio start error: $e';
+          _radioFailure = 'Radio start error: $e — tap Retry to start the radios.';
         });
       }
     }
   }
 
   Future<void> _bootMesh() async {
+    // AP-19: a re-boot first stops any previous runtime (second start_mesh
+    // is rejected while one is live) and clears the stopped state.
+    await _meshSub?.cancel();
+    _meshSub = null;
+    try {
+      await stopMesh();
+    } catch (_) {
+      // No runtime was live; nothing to stop.
+    }
+    if (mounted) {
+      setState(() {
+        _meshStopped = false;
+        _meshStopReason = null;
+      });
+    }
     _attachMobileRadioEventStream();
     final permsOk = await _ensureMobilePermissions(requestFromOs: true);
     if (permsOk) {
@@ -499,15 +600,17 @@ class _MeshShellState extends State<MeshShell>
       setState(() => _myAlias = alias);
     }
     _addLog('INFO', 'core', 'Starting Rust MeshEngine (dataDir=$dataDir)');
-    _meshSub = startMesh(
-      alias: _myAlias,
-      dataDir: dataDir,
-      wifiAware: Platform.isAndroid || Platform.isIOS,
-      wifiDirectGo:
-          Platform.isAndroid || Platform.isWindows || Platform.isLinux,
-      enableTor: _torEnabled,
-      enableGarlic: _i2pEnabled,
-    ).listen((event) async {
+    try {
+      _meshSub = startMesh(
+        alias: _myAlias,
+        dataDir: dataDir,
+        wifiAware: Platform.isAndroid || Platform.isIOS,
+        wifiDirectGo:
+            Platform.isAndroid || Platform.isWindows || Platform.isLinux,
+        enableTor: _torEnabled,
+        enableGarlic: _i2pEnabled,
+      ).listen(
+        (event) async {
       if (!mounted) return;
       switch (event) {
         case UiEvent_PeerUpdated(:final field0):
@@ -524,9 +627,28 @@ class _MeshShellState extends State<MeshShell>
             'mesh',
             'Peer lost: ${gone?.alias ?? idHex.substring(0, 8)}',
           );
-          setState(() => _peers.remove(idHex));
+          // AP-32: losing the selected peer returns to the Nearby Mesh room
+          // and leaves a visible notice instead of a stale DM thread.
+          final wasActive = _activePeerId == idHex;
+          setState(() {
+            _peers.remove(idHex);
+            _activePeerId = activePeerAfterLoss(_activePeerId, idHex);
+            if (wasActive) {
+              _messages.add(
+                _ChatItem(
+                  from: 'System',
+                  channel: 'nearby',
+                  text: '${gone?.alias ?? 'Peer'} left the mesh.',
+                  linkTier: 0,
+                  at: DateTime.now(),
+                  isMe: false,
+                ),
+              );
+            }
+          });
         case UiEvent_Message(
             :final fromAlias,
+            :final fromIdHex,
             :final channel,
             :final text,
             :final linkTier,
@@ -545,6 +667,9 @@ class _MeshShellState extends State<MeshShell>
                 linkTier: linkTier,
                 at: DateTime.now(),
                 isMe: false,
+                // AP-01: route incoming DMs by sender id — the channel of
+                // an incoming DM is our own id, which matches no pane.
+                senderId: fromIdHex,
               ),
             );
           });
@@ -606,14 +731,101 @@ class _MeshShellState extends State<MeshShell>
             () => _statusToast = 'Joining direct Wi-Fi link ($ssid)...',
           );
           try {
-            await _radioMethod.invokeMethod<bool>('joinWifi', {
+            // AP-22: the native join returns false on failure/cancel — show
+            // it instead of silently clearing the toast as if connected.
+            final joined = await _radioMethod.invokeMethod<bool>('joinWifi', {
               'ssid': ssid,
               'passphrase': passphrase,
             });
+            if (joined != true) {
+              _addLog('WARN', 'wifi', 'joinWifi failed/cancelled for $ssid');
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                      'Wi-Fi join failed or was cancelled — tap Fast Transfer to retry.',
+                    ),
+                  ),
+                );
+              }
+            }
           } catch (e) {
             _addLog('ERROR', 'wifi', 'joinWifi failed: $e');
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('Wi-Fi join failed: $e')),
+              );
+            }
           }
           if (mounted) setState(() => _statusToast = null);
+        case UiEvent_WifiUpgradeRequested(
+            :final peerIdHex,
+            :final mode,
+            :final asHost,
+          ):
+          // CR-20: an unsolicited offer must never auto-host or auto-join.
+          // The offer is honoured only after the user confirms here, which
+          // calls back into Rust `confirm_wifi_upgrade`.
+          _addLog('INFO', 'wifi',
+              'Wi-Fi upgrade requested by $peerIdHex mode=$mode asHost=$asHost');
+          if (mounted) {
+            final peerAlias = _peers[peerIdHex]?.alias ?? peerIdHex;
+            final confirmed = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: const Text('Direct Wi-Fi link?'),
+                content: Text(
+                  '$peerAlias wants to switch to a direct Wi-Fi link '
+                  '(${asHost ? 'this device hosts' : 'this device joins'}). '
+                  'Nothing happens until you confirm.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(false),
+                    child: const Text('Decline'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.of(ctx).pop(true),
+                    child: const Text('Confirm'),
+                  ),
+                ],
+              ),
+            );
+            if (confirmed == true) {
+              try {
+                final ok = await confirmWifiUpgrade(peerIdHex: peerIdHex);
+                if (!ok && mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'That Wi-Fi offer has expired — ask the peer to retry.',
+                      ),
+                    ),
+                  );
+                }
+              } catch (e) {
+                _addLog('ERROR', 'wifi', 'confirmWifiUpgrade failed: $e');
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('Wi-Fi upgrade failed: $e')),
+                  );
+                }
+              }
+            }
+          }
+        case UiEvent_PowerModeChanged(:final mode):
+          // AP-05: Rust forwards the requested power mode so the native
+          // bridge can apply the matching scan/advertise cadence.
+          if (Platform.isAndroid || Platform.isIOS) {
+            try {
+              await _radioMethod.invokeMethod<bool>(
+                'setPowerMode',
+                {'mode': mode},
+              );
+            } catch (e) {
+              _addLog('WARN', 'radio', 'setPowerMode failed: $e');
+            }
+          }
         case UiEvent_WifiHostCommand():
           if (Platform.isAndroid) {
             _addLog(
@@ -622,18 +834,78 @@ class _MeshShellState extends State<MeshShell>
               final creds = await _radioMethod
                   .invokeMapMethod<String, dynamic>('startWifiHost');
               if (creds != null) {
-                await notifyWifiHostReady(
-                  ssid: creds['ssid'] as String? ?? '',
-                  passphrase: creds['passphrase'] as String? ?? '',
-                  hostIp: creds['host_ip'] as String? ?? '192.168.49.1',
-                );
+                final ssid = creds['ssid'] as String? ?? '';
+                final passphrase = creds['passphrase'] as String? ?? '';
+                if (ssid.isEmpty || passphrase.isEmpty) {
+                  _addLog('ERROR', 'wifi',
+                      'startWifiHost returned empty credentials');
+                } else {
+                  await notifyWifiHostReady(
+                    ssid: ssid,
+                    passphrase: passphrase,
+                    hostIp: creds['host_ip'] as String? ?? '192.168.49.1',
+                  );
+                }
+              } else {
+                _addLog('ERROR', 'wifi', 'startWifiHost returned no credentials');
               }
             } catch (e) {
               _addLog('ERROR', 'wifi', 'startWifiHost failed: $e');
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Wi-Fi hosting failed: $e')),
+                );
+              }
+            }
+          } else {
+            // AP-18: iOS/macOS have no native Wi-Fi Direct host path; Rust
+            // now fails fast instead of a 10 s timeout, so surface it here
+            // instead of silently doing nothing.
+            _addLog('WARN', 'wifi',
+                'Wi-Fi hosting is not supported on this platform');
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text(
+                    'Wi-Fi hosting is not supported on this platform.',
+                  ),
+                ),
+              );
             }
           }
       }
-    });
+    },
+      // AP-19: a dead Rust stream used to fail silently, leaving stale UI.
+      onError: (Object e) {
+        _addLog('ERROR', 'mesh', 'Mesh stream error: $e');
+        if (mounted) {
+          setState(() {
+            _meshStopped = true;
+            _meshStopReason = e.toString();
+          });
+        }
+      },
+      onDone: () {
+        _addLog('WARN', 'mesh', 'Mesh stream closed');
+        if (mounted) {
+          setState(() {
+            _meshStopped = true;
+            _meshStopReason ??= 'mesh stream closed';
+          });
+        }
+      },
+    );
+  } catch (e) {
+    // AP-19: startMesh itself failing must also surface, not leave the UI
+    // showing an empty-but-healthy mesh.
+    _addLog('ERROR', 'mesh', 'Failed to start mesh: $e');
+    if (mounted) {
+      setState(() {
+        _meshStopped = true;
+        _meshStopReason = e.toString();
+      });
+    }
+  }
   }
 
   int get _activeHeaderTier {
@@ -675,6 +947,8 @@ class _MeshShellState extends State<MeshShell>
     final targetPeer = _activePeerId;
     final channel = targetPeer ?? 'nearby';
 
+    // Keep the echo's index so a failed send can mark this exact bubble.
+    final echoIndex = _messages.length;
     setState(() {
       _messages.add(
         _ChatItem(
@@ -697,9 +971,49 @@ class _MeshShellState extends State<MeshShell>
         await sendBroadcast(channel: 'nearby', text: text);
       }
     } catch (e) {
+      // AP-27: the old code told the user "Queued locally" for a message
+      // that was queued nowhere, persisted nowhere, and lost on restart.
+      // Mark the bubble as failed and offer a retry instead.
+      if (!mounted) return;
+      setState(() {
+        if (echoIndex < _messages.length) {
+          _messages[echoIndex] = _messages[echoIndex].copyWith(failed: true);
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Send failed: $e'),
+          action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () {
+              if (echoIndex < _messages.length) {
+                unawaited(_retrySend(_messages[echoIndex]));
+              }
+            },
+          ),
+        ),
+      );
+    }
+  }
+
+  /// AP-27: re-sends a failed bubble to its original target and clears the
+  /// failed mark on success.
+  Future<void> _retrySend(_ChatItem item) async {
+    try {
+      if (item.channel == 'nearby') {
+        await sendBroadcast(channel: 'nearby', text: item.text);
+      } else {
+        await sendDirectMessage(peerIdHex: item.channel, text: item.text);
+      }
+      if (!mounted) return;
+      final idx = _messages.indexOf(item);
+      if (idx >= 0) {
+        setState(() => _messages[idx] = _messages[idx].copyWith(failed: false));
+      }
+    } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Queued locally ($e)')),
+        SnackBar(content: Text('Send failed: $e')),
       );
     }
   }
@@ -1349,6 +1663,61 @@ class _MeshShellState extends State<MeshShell>
                 ],
               ),
             ),
+          // AP-07/AP-28: persistent radio failure (Bluetooth off at boot,
+          // foreground-service start refused) with a Retry action; also
+          // retried when the app returns to the foreground.
+          if (_radioFailure != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              color: Colors.redAccent.withValues(alpha: 0.14),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.bluetooth_disabled_rounded,
+                    color: Colors.redAccent,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      _radioFailure!,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  FilledButton.tonal(
+                    onPressed: () => _startNativeMobileRadios(),
+                    child: const Text('Retry'),
+                  ),
+                ],
+              ),
+            ),
+          // AP-19: the mesh stream died — say so and offer a re-boot
+          // instead of silently showing stale peers/messages.
+          if (_meshStopped)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              color: Colors.redAccent.withValues(alpha: 0.14),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    color: Colors.redAccent,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      'Mesh stopped${_meshStopReason == null ? '' : ': $_meshStopReason'}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  FilledButton.tonal(
+                    onPressed: () => _bootMesh(),
+                    child: const Text('Restart'),
+                  ),
+                ],
+              ),
+            ),
           if (_statusToast != null)
             Container(
               width: double.infinity,
@@ -1523,7 +1892,26 @@ class _MeshShellState extends State<MeshShell>
               onPressed: () async {
                 HapticFeedback.selectionClick();
                 if (widget.autoBoot) {
-                  await requestWifiUpgrade(peerIdHex: peer.idHex);
+                  // AP-18: surface the fast "unsupported on this platform"
+                  // error instead of silently doing nothing for 10 s.
+                  try {
+                    final ok = await requestWifiUpgrade(peerIdHex: peer.idHex);
+                    if (!ok && mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Wi-Fi upgrade was not accepted by the peer.',
+                          ),
+                        ),
+                      );
+                    }
+                  } catch (e) {
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('Fast Transfer failed: $e')),
+                      );
+                    }
+                  }
                 }
               },
               icon: const Icon(
@@ -1543,12 +1931,16 @@ class _MeshShellState extends State<MeshShell>
   }
 
   Widget _buildChatPane() {
-    final activeChannel = _activePeerId ?? 'nearby';
+    // AP-01: filter by sender id for DMs (see chatMessageVisible), not by
+    // channel alone — an incoming DM's channel is our own id.
     final visible = _messages
         .where(
-          (m) => _activePeerId == null
-              ? m.channel == 'nearby'
-              : m.channel == activeChannel,
+          (m) => chatMessageVisible(
+            senderId: m.senderId,
+            channel: m.channel,
+            isMe: m.isMe,
+            activePeerId: _activePeerId,
+          ),
         )
         .toList();
 
@@ -1601,7 +1993,12 @@ class _MeshShellState extends State<MeshShell>
                   controller: _scrollController,
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                   itemCount: visible.length,
-                  itemBuilder: (_, i) => _MessageBubble(item: visible[i]),
+                  itemBuilder: (_, i) => _MessageBubble(
+                    item: visible[i],
+                    onRetry: visible[i].failed
+                        ? () => _retrySend(visible[i])
+                        : null,
+                  ),
                 ),
         ),
         SafeArea(
@@ -1667,8 +2064,9 @@ class _MeshShellState extends State<MeshShell>
 
 class _MessageBubble extends StatelessWidget {
   final _ChatItem item;
+  final VoidCallback? onRetry;
 
-  const _MessageBubble({required this.item});
+  const _MessageBubble({required this.item, this.onRetry});
 
   @override
   Widget build(BuildContext context) {
@@ -1721,6 +2119,42 @@ class _MessageBubble extends StatelessWidget {
                 item.text,
                 style: const TextStyle(fontSize: 15, height: 1.35),
               ),
+              // AP-27: a failed send is shown as failed, with a retry.
+              if (item.failed) ...[
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.error_outline_rounded,
+                      size: 13,
+                      color: Colors.redAccent,
+                    ),
+                    const SizedBox(width: 4),
+                    const Text(
+                      'Not delivered',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.redAccent,
+                      ),
+                    ),
+                    if (onRetry != null) ...[
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: onRetry,
+                        child: const Text(
+                          'Retry',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.redAccent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
             ],
           ),
         ),

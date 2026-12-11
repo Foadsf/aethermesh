@@ -30,16 +30,6 @@
     <array>
         <string>_aethermesh._udp</string>
     </array>
-    <key>WiFiAwareServices</key>
-    <dict>
-        <key>_aethermesh._udp</key>
-        <dict>
-            <key>Publishable</key>
-            <dict/>
-            <key>Subscribable</key>
-            <dict/>
-        </dict>
-    </dict>
     <key>UIBackgroundModes</key>
     <array>
         <string>bluetooth-central</string>

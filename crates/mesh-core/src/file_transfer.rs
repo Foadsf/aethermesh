@@ -1,6 +1,19 @@
 use crate::wire::{Payload, FILE_CHUNK_BYTES};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::time::Instant;
+
+/// Maximum file size accepted by the reassembler (CR-07). A single
+/// attacker-controlled `total_chunks` must never drive an unbounded allocation.
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum chunk count implied by `MAX_FILE_BYTES / FILE_CHUNK_BYTES`.
+pub const MAX_TOTAL_CHUNKS: u32 = (MAX_FILE_BYTES / FILE_CHUNK_BYTES) as u32;
+/// Maximum concurrent partial transfers (CR-07).
+pub const MAX_IN_FLIGHT_FILES: usize = 16;
+/// Partial transfers older than this are evicted on the next `push_chunk`.
+pub const PARTIAL_FILE_TTL_SECS: u64 = 600;
+/// Maximum accepted file-name length (CR-07: bound attacker-controlled strings).
+pub const MAX_FILE_NAME_LEN: usize = 1024;
 
 /// Slices raw file bytes into content-addressed BLAKE3 `Payload::FileChunk` items.
 pub fn chunk_file(file_name: &str, bytes: &[u8]) -> ([u8; 32], Vec<Payload>) {
@@ -46,6 +59,7 @@ struct PartialFile {
     file_name: String,
     total_chunks: u32,
     chunks: Vec<Option<Vec<u8>>>,
+    updated_at: Instant,
 }
 
 /// Resumable, content-addressed file reassembler verifying BLAKE3 integrity on completion.
@@ -59,6 +73,10 @@ impl FileReassembler {
         Self::default()
     }
 
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
     pub fn push_chunk(
         &mut self,
         file_hash: [u8; 32],
@@ -67,8 +85,36 @@ impl FileReassembler {
         total_chunks: u32,
         data: Vec<u8>,
     ) -> Result<Option<CompletedFile>> {
-        if total_chunks == 0 || chunk_index >= total_chunks {
+        if total_chunks == 0 || total_chunks > MAX_TOTAL_CHUNKS || chunk_index >= total_chunks {
             bail!("invalid file chunk bounds: {chunk_index}/{total_chunks}");
+        }
+        // CR-07: never allocate from an attacker-controlled size without a cap,
+        // and reject oversized chunk payloads (the final chunk may be short).
+        if data.len() > FILE_CHUNK_BYTES {
+            bail!(
+                "file chunk data exceeds FILE_CHUNK_BYTES: {} > {FILE_CHUNK_BYTES}",
+                data.len()
+            );
+        }
+        if file_name.len() > MAX_FILE_NAME_LEN {
+            bail!("file name exceeds MAX_FILE_NAME_LEN");
+        }
+
+        // Evict stale partial transfers first.
+        self.in_flight
+            .retain(|_, p| p.updated_at.elapsed().as_secs() < PARTIAL_FILE_TTL_SECS);
+
+        // Bound concurrent partial transfers: evict the stalest entry when a
+        // new file_hash arrives at capacity.
+        if !self.in_flight.contains_key(&file_hash) && self.in_flight.len() >= MAX_IN_FLIGHT_FILES {
+            if let Some(oldest) = self
+                .in_flight
+                .iter()
+                .min_by_key(|(_, p)| p.updated_at)
+                .map(|(h, _)| *h)
+            {
+                self.in_flight.remove(&oldest);
+            }
         }
 
         let entry = self
@@ -77,13 +123,16 @@ impl FileReassembler {
             .or_insert_with(|| PartialFile {
                 file_name: file_name.to_string(),
                 total_chunks,
+                // Bounded by the MAX_TOTAL_CHUNKS check above (<= 2048 entries).
                 chunks: vec![None; total_chunks as usize],
+                updated_at: Instant::now(),
             });
 
         if entry.total_chunks != total_chunks {
             bail!("mismatched total_chunks for file transfer");
         }
         entry.chunks[chunk_index as usize] = Some(data);
+        entry.updated_at = Instant::now();
 
         if entry.chunks.iter().all(Option::is_some) {
             let finished = self.in_flight.remove(&file_hash).unwrap();

@@ -15,6 +15,22 @@ if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
 fi
 OUT_BIN="$DIST_DIR/aethermesh-linux-${ARCH}.AppImage"
 APPIMAGE_RUNTIME_TAG="${APPIMAGE_RUNTIME_TAG:-20251108}"
+# AP-25: pinned SHA-256 of the AppImage type2-runtime for APPIMAGE_RUNTIME_TAG.
+# Computed from the release artifacts at
+# https://github.com/AppImage/type2-runtime/releases/download/20251108/.
+# If APPIMAGE_RUNTIME_TAG is overridden, these pins must be updated to match
+# (the script refuses to run with a mismatched tag — see the check below).
+APPIMAGE_RUNTIME_SHA256_X86_64="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+APPIMAGE_RUNTIME_SHA256_AARCH64="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
+if [[ "$APPIMAGE_RUNTIME_TAG" != "20251108" ]]; then
+  echo "error: APPIMAGE_RUNTIME_TAG=$APPIMAGE_RUNTIME_TAG has no pinned SHA-256 in this script; update APPIMAGE_RUNTIME_SHA256_X86_64/AARCH64 first." >&2
+  exit 1
+fi
+if [[ "$RUNTIME_NAME" == "runtime-aarch64" ]]; then
+  APPIMAGE_RUNTIME_SHA256="$APPIMAGE_RUNTIME_SHA256_AARCH64"
+else
+  APPIMAGE_RUNTIME_SHA256="$APPIMAGE_RUNTIME_SHA256_X86_64"
+fi
 
 rm -rf "$WORK_DIR"
 mkdir -p "$APPDIR/usr/bin" "$DIST_DIR"
@@ -73,11 +89,27 @@ EOF
 chmod +x "$APPDIR/AppRun"
 
 # 7. Fetch static FUSE3-compatible AppImage type2-runtime (zero libfuse2 required)
+# AP-25: the runtime is verified against its pinned SHA-256 before use, and a
+# cached copy is re-verified (not trusted forever) — a stale or tampered
+# cached runtime is re-downloaded instead of being baked into the AppImage.
 RUNTIME="$ROOT_DIR/build/${RUNTIME_NAME}"
-if [[ ! -f "$RUNTIME" ]]; then
+verify_runtime() {
+  printf '%s  %s\n' "$APPIMAGE_RUNTIME_SHA256" "$RUNTIME" | sha256sum -c - >/dev/null 2>&1
+}
+if [[ -f "$RUNTIME" ]] && verify_runtime; then
+  echo "Using cached AppImage runtime (SHA-256 verified): $RUNTIME"
+else
+  if [[ -f "$RUNTIME" ]]; then
+    echo "Cached AppImage runtime failed SHA-256 verification; re-downloading: $RUNTIME" >&2
+  fi
   curl -fsSL \
     "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_TAG}/${RUNTIME_NAME}" \
     -o "$RUNTIME"
+  if ! verify_runtime; then
+    echo "error: downloaded AppImage runtime failed SHA-256 verification (expected $APPIMAGE_RUNTIME_SHA256)" >&2
+    rm -f "$RUNTIME"
+    exit 1
+  fi
 fi
 
 # 8. Compress payload with zstd (required by static type2-runtime) and fuse into 1 monolithic binary

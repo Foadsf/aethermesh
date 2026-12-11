@@ -1,9 +1,9 @@
 use crate::crypto::{CryptoManager, NodeIdentity};
-use crate::file_transfer::{chunk_file, CompletedFile, FileReassembler};
+use crate::file_transfer::{chunk_file, CompletedFile, FileReassembler, MAX_FILE_BYTES};
 use crate::lan_discovery::local_lan_quic_addrs;
 use crate::storage::MAX_OVERLAY_PEERS;
 use crate::wire::*;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use lru::LruCache;
 use std::collections::HashMap;
@@ -15,6 +15,25 @@ use tokio::sync::{broadcast, Mutex};
 
 const MAX_DTN_BUNDLES: usize = 512;
 const SEEN_CACHE_CAP: usize = 8192;
+/// CR-03: envelopes older than this are dropped as probable replays. The
+/// in-memory dedup cache alone cannot protect a restarted node, so freshness
+/// is enforced on the signed timestamp. (Residual: replays *within* the
+/// window after a restart are still possible; a persistent seen-set or
+/// per-sender sequence number is needed to close that fully.)
+const MAX_ENVELOPE_AGE_MS: u64 = 600_000; // 10 minutes
+/// CR-03: clock-skew allowance for envelopes timestamped in the future.
+const MAX_ENVELOPE_FUTURE_SKEW_MS: u64 = 300_000; // 5 minutes
+/// CR-08: maximum peers kept in the peer table (oldest evicted when full).
+const MAX_PEERS: usize = 1024;
+/// CR-05: maximum bundle ids honoured per BundleRequest.
+const MAX_BUNDLE_REQUEST_IDS: usize = 32;
+/// CR-21: minimum hex-prefix length for peer resolution.
+const MIN_HEX_PREFIX_LEN: usize = 8;
+/// CR-19/CR-20: how long an outgoing escalation request / stored incoming
+/// offer stays valid.
+const WIFI_ESCALATION_TTL_MS: u64 = 120_000;
+/// CR-20: minimum interval between honoured WifiUpgradeOffers from one peer.
+const WIFI_OFFER_MIN_INTERVAL_MS: u64 = 10_000;
 
 /// Beacons are broadcast every 5 s. A peer reachable over a local transport (BLE, LAN, P2P Wi-Fi)
 /// that has been silent for this long is considered gone and is evicted from the peer table.
@@ -123,10 +142,63 @@ struct EngineState {
     quic_port: u16,
     crypto: CryptoManager,
     seen: LruCache<MsgId, ()>,
-    dtn_store: HashMap<MsgId, MeshEnvelope>,
+    /// CR-23: bounded LRU — the oldest bundle is evicted when full instead
+    /// of the store silently refusing new bundles forever.
+    dtn_store: LruCache<MsgId, MeshEnvelope>,
     peers: HashMap<NodeId, PeerView>,
     reassembler: BleReassembler,
     file_reassembler: FileReassembler,
+    /// CR-19: escalation sessions WE requested (session_id -> peer + expiry).
+    /// Incoming WifiCredentials are accepted only for a matching live entry.
+    pending_escalations: HashMap<u64, PendingEscalation>,
+    /// CR-20: incoming WifiUpgradeOffers awaiting confirmation, keyed by
+    /// (peer, session_id). Offers are never auto-honoured.
+    pending_offers: HashMap<(NodeId, u64), PendingOffer>,
+    /// CR-20: last honoured WifiUpgradeOffer per peer, for rate-limiting.
+    wifi_offer_last_ms: HashMap<NodeId, u64>,
+}
+
+struct PendingEscalation {
+    peer: NodeId,
+    expires_ms: u64,
+}
+
+struct PendingOffer {
+    prefer_aware: bool,
+    host_score: u16,
+    expires_ms: u64,
+}
+
+/// Payloads that must never be retained in the DTN store for third-party
+/// serving (CR-01/CR-05): beacons are inventory, handshakes are ephemeral,
+/// and credentials must never be servable to anyone.
+fn should_store_payload(payload: &Payload) -> bool {
+    !matches!(
+        payload,
+        Payload::Beacon { .. }
+            | Payload::NoiseHandshake { .. }
+            | Payload::WifiCredentials { .. }
+            | Payload::WifiCredentialsEncrypted { .. }
+    )
+}
+
+fn wifi_host_decision(
+    local_caps: RadioCaps,
+    prefer_aware: bool,
+    host_score: u16,
+    my_id: NodeId,
+    peer: NodeId,
+) -> (WifiLinkMode, bool) {
+    let mode = if prefer_aware && local_caps.wifi_aware {
+        WifiLinkMode::WifiAwareNan
+    } else if local_caps.wifi_direct_go {
+        WifiLinkMode::WifiDirectGo
+    } else {
+        WifiLinkMode::EphemeralSoftAp
+    };
+    let we_host = local_caps.host_score() > host_score
+        || (local_caps.host_score() == host_score && my_id > peer);
+    (mode, we_host)
 }
 
 pub struct MeshEngine {
@@ -169,10 +241,13 @@ impl MeshEngine {
                 quic_port,
                 crypto: CryptoManager::new(identity),
                 seen: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
-                dtn_store: HashMap::new(),
+                dtn_store: LruCache::new(NonZeroUsize::new(MAX_DTN_BUNDLES).unwrap()),
                 peers: HashMap::new(),
                 reassembler: BleReassembler::new(),
                 file_reassembler: FileReassembler::new(),
+                pending_escalations: HashMap::new(),
+                pending_offers: HashMap::new(),
+                wifi_offer_last_ms: HashMap::new(),
             }),
             transport,
             events_tx,
@@ -243,12 +318,23 @@ impl MeshEngine {
     }
 
     pub async fn resolve_peer_by_hex_prefix(&self, hex_prefix: &str) -> Option<NodeId> {
+        // CR-21: an empty/short/ambiguous prefix must never resolve to an
+        // arbitrary peer (HashMap order is random). Require a minimum length
+        // and exactly one match.
         let prefix = hex_prefix.to_ascii_lowercase();
+        if prefix.len() < MIN_HEX_PREFIX_LEN || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
         let st = self.state.lock().await;
-        st.peers
+        let mut matches = st
+            .peers
             .keys()
-            .find(|id| hex_encode(*id).starts_with(&prefix))
-            .copied()
+            .filter(|id| hex_encode(*id).starts_with(&prefix));
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None; // Ambiguous.
+        }
+        Some(*first)
     }
 
     pub async fn ingest_ble_fragment(&self, raw_chunk: &[u8]) -> Result<()> {
@@ -266,16 +352,29 @@ impl MeshEngine {
         let mut env = MeshEnvelope::decode(raw)?;
         NodeIdentity::verify_envelope(&env)?;
 
+        // CR-03: reject stale or far-future envelopes — the signed timestamp
+        // is the only replay defence that survives a restart / cache flush.
+        let now = now_ms();
+        if env.timestamp_ms > now.saturating_add(MAX_ENVELOPE_FUTURE_SKEW_MS)
+            || now.saturating_sub(env.timestamp_ms) > MAX_ENVELOPE_AGE_MS
+        {
+            return Ok(());
+        }
+        // CR-06: clamp inbound TTL to DEFAULT_TTL before relaying/storing.
+        if env.ttl > DEFAULT_TTL {
+            env.ttl = DEFAULT_TTL;
+        }
+
         let (my_id, privacy_profile) = {
             let mut st = self.state.lock().await;
             if st.seen.put(env.id, ()).is_some() {
                 return Ok(()); // Deduplicated: already seen
             }
-            // Store-and-forward retention for non-beacon payloads (bounded to MAX_DTN_BUNDLES).
-            if !matches!(env.payload, Payload::Beacon { .. })
-                && st.dtn_store.len() < MAX_DTN_BUNDLES
-            {
-                st.dtn_store.insert(env.id, env.clone());
+            // Store-and-forward retention for non-beacon payloads. The LRU
+            // evicts the oldest bundle when full (CR-23); credentials and
+            // handshakes are never stored (CR-01/CR-05).
+            if should_store_payload(&env.payload) {
+                st.dtn_store.put(env.id, env.clone());
             }
             (st.crypto.identity.node_id(), st.privacy_profile)
         };
@@ -310,6 +409,15 @@ impl MeshEngine {
     }
 
     async fn handle_local_payload(&self, env: &MeshEnvelope, via_link: LinkKind) -> Result<()> {
+        // CR-04: single self-sender guard covering every payload arm. Our own
+        // envelopes can echo back via store-and-forward after a restart (the
+        // in-memory dedup cache starts empty); none of them may act locally.
+        {
+            let st = self.state.lock().await;
+            if env.sender == st.crypto.identity.node_id() {
+                return Ok(());
+            }
+        }
         match &env.payload {
             Payload::Beacon {
                 alias,
@@ -338,6 +446,18 @@ impl MeshEngine {
                         overlay: overlay.clone(),
                         last_seen_ms: now_ms(),
                     };
+                    // CR-08: bound the peer table; evict the stalest peer
+                    // when a new peer arrives at capacity.
+                    if !st.peers.contains_key(&env.sender) && st.peers.len() >= MAX_PEERS {
+                        if let Some(oldest) = st
+                            .peers
+                            .values()
+                            .min_by_key(|p| p.last_seen_ms)
+                            .map(|p| p.node_id)
+                        {
+                            st.peers.remove(&oldest);
+                        }
+                    }
                     st.peers.insert(env.sender, view.clone());
 
                     let missing: Vec<MsgId> = known_bundles
@@ -432,10 +552,14 @@ impl MeshEngine {
             }
 
             Payload::BundleRequest { ids } => {
+                // CR-05: cap the id list and serve a bundle only if it is
+                // public or addressed to the requester.
                 let bundles: Vec<Vec<u8>> = {
                     let st = self.state.lock().await;
                     ids.iter()
-                        .filter_map(|id| st.dtn_store.get(id))
+                        .take(MAX_BUNDLE_REQUEST_IDS)
+                        .filter_map(|id| st.dtn_store.peek(id))
+                        .filter(|e| e.recipient.is_none() || e.recipient == Some(env.sender))
                         .filter_map(|e| e.encode().ok())
                         .collect()
                 };
@@ -461,15 +585,24 @@ impl MeshEngine {
             }
 
             Payload::NoiseHandshake { step, data } => {
+                // CR-13: `step` is attacker-controlled; only 1-3 are valid,
+                // and the reply step must use checked_add (step 255 used to
+                // panic in debug / wrap to 0 in release).
+                if !(1..=3).contains(step) {
+                    return Ok(());
+                }
                 let reply = {
                     let mut st = self.state.lock().await;
                     st.crypto.process_handshake(env.sender, data)?
                 };
                 if let Some(reply_bytes) = reply {
+                    let Some(next_step) = step.checked_add(1) else {
+                        return Ok(());
+                    };
                     self.send_signed(
                         Some(env.sender),
                         Payload::NoiseHandshake {
-                            step: step + 1,
+                            step: next_step,
                             data: reply_bytes,
                         },
                         DEFAULT_TTL,
@@ -482,29 +615,38 @@ impl MeshEngine {
                 channel,
                 ciphertext,
             } => {
-                let (text, alias) = {
+                let (channel, text, alias) = {
                     let mut st = self.state.lock().await;
-                    // Our own broadcast can come back through store-and-forward after a restart
-                    // (the in-memory dedup cache starts empty); it is not an incoming message.
-                    if env.sender == st.crypto.identity.node_id() {
-                        return Ok(());
-                    }
                     let plain = if env.recipient.is_some() {
                         st.crypto.decrypt_from(&env.sender, ciphertext)?
                     } else {
                         ciphertext.clone() // Public mesh room (signed by sender Ed25519 key)
+                    };
+                    // CR-17: for direct messages the real channel travels
+                    // inside the ciphertext as postcard (channel, text).
+                    // Old senders put the channel in the envelope and raw
+                    // text in the ciphertext; accept that shape too.
+                    let (channel, text) = if env.recipient.is_some() {
+                        match postcard::from_bytes::<(String, String)>(&plain) {
+                            Ok((ch, tx)) => (ch, tx),
+                            Err(_) => {
+                                (channel.clone(), String::from_utf8_lossy(&plain).to_string())
+                            }
+                        }
+                    } else {
+                        (channel.clone(), String::from_utf8_lossy(&plain).to_string())
                     };
                     let alias = st
                         .peers
                         .get(&env.sender)
                         .map(|p| p.alias.clone())
                         .unwrap_or_else(|| hex_short(&env.sender));
-                    (String::from_utf8_lossy(&plain).to_string(), alias)
+                    (channel, text, alias)
                 };
                 let _ = self.events_tx.send(MeshEvent::MessageReceived {
                     from: env.sender,
                     alias,
-                    channel: channel.clone(),
+                    channel,
                     text,
                     link_kind: via_link,
                 });
@@ -543,64 +685,240 @@ impl MeshEngine {
                 }
             }
 
+            Payload::EncryptedFileChunk {
+                file_hash,
+                chunk_index,
+                total_chunks,
+                ciphertext,
+            } => {
+                // CR-02/CR-17: direct file chunk; decrypt (file_name, data)
+                // from the Noise session, then reassemble as usual.
+                let completed = {
+                    let mut st = self.state.lock().await;
+                    let plain = st.crypto.decrypt_from(&env.sender, ciphertext)?;
+                    let (file_name, data): (String, Vec<u8>) = postcard::from_bytes(&plain)?;
+                    let alias = st
+                        .peers
+                        .get(&env.sender)
+                        .map(|p| p.alias.clone())
+                        .unwrap_or_else(|| hex_short(&env.sender));
+                    let maybe_file = st.file_reassembler.push_chunk(
+                        *file_hash,
+                        &file_name,
+                        *chunk_index,
+                        *total_chunks,
+                        data,
+                    )?;
+                    maybe_file.map(|f| (alias, f))
+                };
+                if let Some((alias, file)) = completed {
+                    let _ = self.events_tx.send(MeshEvent::FileReceived {
+                        from: env.sender,
+                        alias,
+                        file,
+                        link_kind: via_link,
+                    });
+                }
+            }
+
             Payload::WifiUpgradeOffer {
                 session_id,
                 prefer_aware,
                 host_score,
             } => {
+                // CR-20: an unsolicited offer must NEVER auto-host or hand
+                // out credentials. The offer is stored and surfaced via
+                // WifiUpgradeRequested; it is honoured only once the local
+                // side has also requested escalation with this peer
+                // (request_wifi_escalation / confirm_wifi_escalation), which
+                // is the user-confirmation gate. Offers are rate-limited.
+                let now = now_ms();
+                let solicited = {
+                    let mut st = self.state.lock().await;
+                    if let Some(last) = st.wifi_offer_last_ms.get(&env.sender) {
+                        if now.saturating_sub(*last) < WIFI_OFFER_MIN_INTERVAL_MS {
+                            return Ok(());
+                        }
+                    }
+                    st.wifi_offer_last_ms.insert(env.sender, now);
+                    st.pending_offers.insert(
+                        (env.sender, *session_id),
+                        PendingOffer {
+                            prefer_aware: *prefer_aware,
+                            host_score: *host_score,
+                            expires_ms: now + WIFI_ESCALATION_TTL_MS,
+                        },
+                    );
+                    st.pending_escalations
+                        .values()
+                        .any(|p| p.peer == env.sender && p.expires_ms > now)
+                };
                 let (local_caps, my_id) = {
                     let st = self.state.lock().await;
                     (st.local_caps, st.crypto.identity.node_id())
                 };
-                let mode = if *prefer_aware && local_caps.wifi_aware {
-                    WifiLinkMode::WifiAwareNan
-                } else if local_caps.wifi_direct_go {
-                    WifiLinkMode::WifiDirectGo
-                } else {
-                    WifiLinkMode::EphemeralSoftAp
-                };
-
-                let we_host = local_caps.host_score() > *host_score
-                    || (local_caps.host_score() == *host_score && my_id > env.sender);
-
+                let (mode, we_host) =
+                    wifi_host_decision(local_caps, *prefer_aware, *host_score, my_id, env.sender);
                 let _ = self.events_tx.send(MeshEvent::WifiUpgradeRequested {
                     peer: env.sender,
                     mode,
                     as_host: we_host,
                 });
-
-                if we_host {
-                    let (ssid, passphrase, host_ip) = self.transport.start_wifi_host(mode).await?;
-                    self.send_signed(
-                        Some(env.sender),
-                        Payload::WifiCredentials {
-                            session_id: *session_id,
-                            mode,
-                            ssid,
-                            passphrase,
-                            host_ip,
-                            quic_port: QUIC_PORT,
-                        },
-                        1,
-                    )
-                    .await?;
+                if solicited {
+                    let _ = self
+                        .honour_stored_offer(env.sender, *session_id, true)
+                        .await;
                 }
             }
 
-            Payload::WifiCredentials {
-                mode,
-                ssid,
-                passphrase,
-                host_ip,
-                quic_port,
-                ..
+            Payload::WifiCredentials { .. } => {
+                // CR-01/CR-19: plaintext credentials are never honoured.
+                // Legitimate credentials arrive as WifiCredentialsEncrypted.
+            }
+
+            Payload::WifiCredentialsEncrypted {
+                session_id,
+                ciphertext,
             } => {
-                self.transport
-                    .join_wifi_peer(*mode, ssid, passphrase, host_ip, *quic_port)
-                    .await?;
+                // CR-19: accept credentials only for a pending escalation WE
+                // requested from this peer with a matching session id.
+                // Anything else is silently ignored — no Wi-Fi join.
+                let accepted = {
+                    let mut st = self.state.lock().await;
+                    let now = now_ms();
+                    let matches_pending = matches!(
+                        st.pending_escalations.get(session_id),
+                        Some(p) if p.peer == env.sender && p.expires_ms > now
+                    );
+                    if !matches_pending {
+                        None
+                    } else {
+                        st.pending_escalations.remove(session_id);
+                        let plain = match st.crypto.decrypt_from(&env.sender, ciphertext) {
+                            Ok(plain) => plain,
+                            Err(_) => return Ok(()),
+                        };
+                        postcard::from_bytes::<(WifiLinkMode, String, String, String, u16)>(&plain)
+                            .ok()
+                    }
+                };
+                if let Some((mode, ssid, passphrase, host_ip, quic_port)) = accepted {
+                    self.transport
+                        .join_wifi_peer(mode, &ssid, &passphrase, &host_ip, quic_port)
+                        .await?;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Accepts a stored incoming `WifiUpgradeOffer` from `peer` (CR-20).
+    /// This is the user-confirmation path: the app calls it after the user
+    /// approves the `WifiUpgradeRequested` event. Hosts if our score wins and
+    /// sends Noise-encrypted credentials; returns `Ok(false)` when no live
+    /// offer from the peer exists.
+    pub async fn confirm_wifi_escalation(&self, peer: NodeId) -> Result<bool> {
+        let session_id = {
+            let st = self.state.lock().await;
+            let now = now_ms();
+            st.pending_offers
+                .iter()
+                .filter(|((p, _), o)| *p == peer && o.expires_ms > now)
+                .map(|((_, s), _)| *s)
+                .max()
+        };
+        match session_id {
+            Some(session_id) => self.honour_stored_offer(peer, session_id, false).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Honours a stored incoming offer: hosts (if we win the score) and sends
+    /// Noise-encrypted credentials to the peer. When `require_pending` is set,
+    /// the offer is honoured only if we have a live outgoing escalation
+    /// request for that peer (CR-20). Returns `Ok(false)` if there is nothing
+    /// (live) to honour.
+    async fn honour_stored_offer(
+        &self,
+        peer: NodeId,
+        session_id: u64,
+        require_pending: bool,
+    ) -> Result<bool> {
+        let (mode, we_host) = {
+            let mut st = self.state.lock().await;
+            let now = now_ms();
+            let Some(offer) = st.pending_offers.remove(&(peer, session_id)) else {
+                return Ok(false);
+            };
+            if offer.expires_ms <= now {
+                return Ok(false);
+            }
+            if require_pending
+                && !st
+                    .pending_escalations
+                    .values()
+                    .any(|p| p.peer == peer && p.expires_ms > now)
+            {
+                return Ok(false);
+            }
+            let my_id = st.crypto.identity.node_id();
+            let (mode, we_host) = wifi_host_decision(
+                st.local_caps,
+                offer.prefer_aware,
+                offer.host_score,
+                my_id,
+                peer,
+            );
+            (mode, we_host)
+        };
+        if !we_host {
+            // The peer hosts; it sends credentials when it honours our offer.
+            return Ok(true);
+        }
+        let (ssid, passphrase, host_ip) = self.transport.start_wifi_host(mode).await?;
+        self.send_encrypted_credentials(peer, session_id, mode, ssid, passphrase, host_ip)
+            .await?;
+        Ok(true)
+    }
+
+    /// Sends Wi-Fi credentials encrypted with the recipient's established
+    /// Noise session (CR-01). Refuses when there is no established session,
+    /// and delivers QUIC-then-overlay only — never BLE-broadcasts credentials.
+    async fn send_encrypted_credentials(
+        &self,
+        peer: NodeId,
+        session_id: u64,
+        mode: WifiLinkMode,
+        ssid: String,
+        passphrase: String,
+        host_ip: String,
+    ) -> Result<()> {
+        let ciphertext = {
+            let mut st = self.state.lock().await;
+            if !st.crypto.is_established(&peer) {
+                bail!("refusing to send Wi-Fi credentials without an established Noise session");
+            }
+            let plain = postcard::to_allocvec(&(mode, &ssid, &passphrase, &host_ip, QUIC_PORT))?;
+            st.crypto.encrypt_for(&peer, &plain)?
+        };
+        let payload = Payload::WifiCredentialsEncrypted {
+            session_id,
+            ciphertext,
+        };
+        let raw = self.encode_signed(Some(peer), payload, 1, false).await?;
+        if self
+            .transport
+            .send_quic_envelope(peer, raw.clone())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if self.state.lock().await.privacy_profile != PrivacyProfile::LocalOnly {
+            self.transport.send_overlay_envelope(peer, raw).await?;
+            return Ok(());
+        }
+        bail!("no direct transport available for Wi-Fi credentials")
     }
 
     pub async fn send_text(
@@ -609,18 +927,23 @@ impl MeshEngine {
         channel: String,
         text: String,
     ) -> Result<()> {
-        let ciphertext = {
+        // CR-17: for a direct message the channel travels INSIDE the Noise
+        // ciphertext (postcard (channel, text)) and the envelope channel is
+        // left empty, so relays learn no channel metadata. Broadcasts keep
+        // the public channel in the envelope with raw text.
+        let (envelope_channel, ciphertext) = {
             let mut st = self.state.lock().await;
             if let Some(peer) = recipient {
-                st.crypto.encrypt_for(&peer, text.as_bytes())?
+                let plain = postcard::to_allocvec(&(&channel, &text))?;
+                (String::new(), st.crypto.encrypt_for(&peer, &plain)?)
             } else {
-                text.into_bytes()
+                (channel, text.into_bytes())
             }
         };
         self.send_signed(
             recipient,
             Payload::EncryptedMessage {
-                channel,
+                channel: envelope_channel,
                 ciphertext,
             },
             DEFAULT_TTL,
@@ -634,9 +957,49 @@ impl MeshEngine {
         file_name: &str,
         bytes: &[u8],
     ) -> Result<[u8; 32]> {
+        if bytes.len() > MAX_FILE_BYTES {
+            bail!("file exceeds MAX_FILE_BYTES ({MAX_FILE_BYTES} bytes)");
+        }
         let (hash, chunks) = chunk_file(file_name, bytes);
-        for payload in chunks {
-            self.send_signed(recipient, payload, DEFAULT_TTL).await?;
+        if let Some(peer) = recipient {
+            // CR-02: direct transfers are Noise-encrypted per chunk
+            // (file_name + data inside the ciphertext); refuse without an
+            // established session rather than leaking plaintext to relays.
+            let encrypted: Vec<Payload> = {
+                let mut st = self.state.lock().await;
+                if !st.crypto.is_established(&peer) {
+                    bail!("no established Noise session for direct file transfer");
+                }
+                let mut out = Vec::with_capacity(chunks.len());
+                for payload in chunks {
+                    if let Payload::FileChunk {
+                        file_hash,
+                        file_name,
+                        chunk_index,
+                        total_chunks,
+                        data,
+                    } = payload
+                    {
+                        let plain = postcard::to_allocvec(&(&file_name, &data))?;
+                        let ciphertext = st.crypto.encrypt_for(&peer, &plain)?;
+                        out.push(Payload::EncryptedFileChunk {
+                            file_hash,
+                            chunk_index,
+                            total_chunks,
+                            ciphertext,
+                        });
+                    }
+                }
+                out
+            };
+            for payload in encrypted {
+                self.send_signed(recipient, payload, DEFAULT_TTL).await?;
+            }
+        } else {
+            // Broadcast files are explicitly public.
+            for payload in chunks {
+                self.send_signed(recipient, payload, DEFAULT_TTL).await?;
+            }
         }
         Ok(hash)
     }
@@ -653,17 +1016,53 @@ impl MeshEngine {
             st.local_caps
         };
 
+        // CR-19/CR-20: record the request so returned credentials can be
+        // matched to it, and so an incoming offer from this peer counts as
+        // solicited.
+        let session_id: u64 = rand::random();
+        {
+            let mut st = self.state.lock().await;
+            st.pending_escalations.insert(
+                session_id,
+                PendingEscalation {
+                    peer,
+                    expires_ms: now_ms() + WIFI_ESCALATION_TTL_MS,
+                },
+            );
+        }
+
         self.send_signed(
             Some(peer),
             Payload::WifiUpgradeOffer {
-                session_id: rand::random(),
+                session_id,
                 prefer_aware: caps.wifi_aware,
                 host_score: caps.host_score(),
             },
             1,
         )
         .await?;
+        // If the peer already offered escalation to us, honour it now that
+        // we have requested (CR-20 mutual-confirmation flow).
+        let _ = self.honour_latest_stored_offer(peer).await;
         Ok(true)
+    }
+
+    /// Honours the latest live stored offer from `peer`, if any, requiring a
+    /// live outgoing escalation request for that peer (CR-20).
+    async fn honour_latest_stored_offer(&self, peer: NodeId) -> Result<bool> {
+        let session_id = {
+            let st = self.state.lock().await;
+            let now = now_ms();
+            st.pending_offers
+                .iter()
+                .filter(|((p, _), o)| *p == peer && o.expires_ms > now)
+                .map(|((_, s), _)| *s)
+                .max()
+        };
+        match session_id {
+            Some(session_id) => self.honour_stored_offer(peer, session_id, true).await,
+            None => Ok(false),
+        }
     }
 
     /// Broadcasts a local beacon (with LAN addresses + PEX) to local radios and a strictly
@@ -674,7 +1073,13 @@ impl MeshEngine {
             (
                 st.alias.clone(),
                 st.local_caps,
-                st.dtn_store.keys().take(32).copied().collect::<Vec<_>>(),
+                // CR-01/CR-23: only bundles actually retained in the (LRU,
+                // credential/handshake-free) DTN store are advertised.
+                st.dtn_store
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .take(32)
+                    .collect::<Vec<_>>(),
                 st.privacy_profile,
                 st.quic_port,
             )
@@ -758,8 +1163,9 @@ impl MeshEngine {
         };
         st.crypto.identity.sign_envelope(&mut env)?;
         st.seen.put(env.id, ());
-        if store_in_dtn && st.dtn_store.len() < MAX_DTN_BUNDLES {
-            st.dtn_store.insert(env.id, env.clone());
+        if store_in_dtn && should_store_payload(&env.payload) {
+            // LRU put evicts the oldest bundle when full (CR-23).
+            st.dtn_store.put(env.id, env.clone());
         }
         env.encode()
     }

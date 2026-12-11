@@ -27,6 +27,7 @@ snow.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 # Optional embedded Tor v3 overlay (Arti)
 arti-client = { workspace = true, optional = true }

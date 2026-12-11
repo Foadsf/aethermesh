@@ -1,14 +1,25 @@
 use crate::crypto::NodeIdentity;
 use crate::wire::{hex_decode_32, hex_encode, NodeId, OverlayEndpoints};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 pub const MAX_OVERLAY_PEERS: usize = 8;
 const MAX_STORED_PEERS: usize = 256;
+/// Maximum accepted `identity.bin` size (CR-11). A real identity is ~100 bytes.
+const MAX_IDENTITY_FILE_BYTES: u64 = 8192;
+/// Maximum accepted `peers.json` size (CR-18).
+const MAX_PEERS_JSON_BYTES: u64 = 1024 * 1024;
+/// Maximum stored alias / endpoint string lengths (CR-18).
+const MAX_PEER_ALIAS_LEN: usize = 128;
+const MAX_ONION_LEN: usize = 128;
+const MAX_I2P_DEST_LEN: usize = 2048;
 
 #[derive(Serialize, Deserialize)]
 struct PersistedIdentity {
@@ -23,24 +34,40 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<NodeIdentity> {
     let path = data_dir.join("identity.bin");
 
     if path.exists() {
+        // CR-11: cap the file size before reading, validate Noise key lengths,
+        // and verify the loaded identity can actually build Noise states.
+        // A corrupt file is rejected, never silently accepted or half-loaded.
+        let size = fs::metadata(&path)?.len();
+        if size > MAX_IDENTITY_FILE_BYTES {
+            bail!("identity.bin too large ({size} bytes)");
+        }
         let raw = fs::read(&path)?;
         let saved: PersistedIdentity = postcard::from_bytes(&raw)?;
-        return Ok(NodeIdentity::from_secret_bytes(
-            saved.ed_secret,
-            saved.noise_priv,
-            saved.noise_pub,
-        ));
+        if saved.noise_priv.len() != 32 || saved.noise_pub.len() != 32 {
+            bail!("identity.bin has invalid Noise key lengths");
+        }
+        let identity =
+            NodeIdentity::from_secret_bytes(saved.ed_secret, saved.noise_priv, saved.noise_pub);
+        identity.validate()?;
+        return Ok(identity);
     }
 
     let identity = NodeIdentity::generate()?;
     let (ed_secret, noise_priv, noise_pub) = identity.to_secret_bytes();
-    let raw = postcard::to_allocvec(&PersistedIdentity {
+    let mut saved = PersistedIdentity {
         ed_secret,
         noise_priv,
         noise_pub,
-    })?;
+    };
+    let raw = postcard::to_allocvec(&saved)?;
+    // CR-12: clear the in-memory secret copies once serialized.
+    saved.ed_secret.zeroize();
+    saved.noise_priv.zeroize();
+    saved.noise_pub.zeroize();
 
     atomic_write(&path, &raw)?;
+    // The temp file is already created 0600 (see atomic_write); keep the
+    // post-rename chmod as belt-and-braces for filesystems that ignore it.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -71,14 +98,60 @@ impl PeerBook {
         let mut peers = HashMap::new();
 
         if path.exists() {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Ok(raw_map) = serde_json::from_str::<HashMap<String, StoredPeer>>(&text) {
-                    for (hex_id, entry) in raw_map {
-                        if let Some(id) = hex_decode_32(&hex_id) {
-                            peers.insert(id, entry);
-                        }
+            // CR-18: a corrupt peers.json must surface an error and be
+            // preserved for recovery, never silently discarded.
+            let size = fs::metadata(&path)?.len();
+            if size > MAX_PEERS_JSON_BYTES {
+                bail!("peers.json too large ({size} bytes)");
+            }
+            let text = fs::read_to_string(&path)?;
+            let raw_map: HashMap<String, StoredPeer> = match serde_json::from_str(&text) {
+                Ok(map) => map,
+                Err(e) => {
+                    let backup = path.with_file_name(format!("peers.json.corrupt-{}", now_ms()));
+                    // Best-effort preservation; the error is returned regardless.
+                    let _ = fs::rename(&path, &backup);
+                    bail!(
+                        "peers.json is corrupt (preserved at {}): {e}",
+                        backup.display()
+                    );
+                }
+            };
+            // Validate + bound every entry (CR-18): sanitize endpoints,
+            // cap string lengths, clamp far-future timestamps, cap the map.
+            let now = now_ms();
+            let mut entries: Vec<(NodeId, StoredPeer)> = Vec::new();
+            for (hex_id, mut entry) in raw_map {
+                let Some(id) = hex_decode_32(&hex_id) else {
+                    continue;
+                };
+                if entry.alias.chars().count() > MAX_PEER_ALIAS_LEN {
+                    entry.alias = entry.alias.chars().take(MAX_PEER_ALIAS_LEN).collect();
+                }
+                if let Some(o) = &entry.endpoints.onion_v3 {
+                    if o.len() > MAX_ONION_LEN {
+                        entry.endpoints.onion_v3 = None;
                     }
                 }
+                if let Some(i) = &entry.endpoints.i2p_dest {
+                    if i.len() > MAX_I2P_DEST_LEN {
+                        entry.endpoints.i2p_dest = None;
+                    }
+                }
+                entry.endpoints = entry.endpoints.sanitized_for_anonymous_egress();
+                if entry.endpoints.is_empty() {
+                    continue;
+                }
+                if entry.last_seen_ms > now.saturating_add(86_400_000) {
+                    entry.last_seen_ms = now;
+                }
+                entries.push((id, entry));
+            }
+            // Keep the most recently seen entries when over the cap.
+            entries.sort_by_key(|(_, e)| std::cmp::Reverse(e.last_seen_ms));
+            entries.truncate(MAX_STORED_PEERS);
+            for (id, entry) in entries {
+                peers.insert(id, entry);
             }
         }
 
@@ -142,10 +215,37 @@ impl PeerBook {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
+    // CR-10: the temp file is created with O_EXCL, a random name, and mode
+    // 0600 *before* any secret bytes are written, so private key material is
+    // never observable at default (0644) permissions — not even briefly.
+    // (No restrictive Windows ACL exists yet; see the report.)
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{:016x}", rand::random::<u64>()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(bytes)?;
+    // Best-effort durability so a crash mid-write cannot leave a torn file
+    // that the next load silently discards (CR-18).
+    let _ = f.sync_all();
+    drop(f);
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 #[cfg(test)]

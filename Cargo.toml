@@ -54,6 +54,7 @@ tor-rtcompat = "0.48.0"
 tracing = "0.1"
 uuid = "1.11"
 yosemite = "0.7.0"
+zeroize = "1.8"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [profile.release]

@@ -126,6 +126,14 @@ impl MeshInvite {
     }
 
     /// Parses `aether://...`, raw `*.onion`, or raw `*.b32.i2p` / base64 I2P destination strings.
+    ///
+    /// Raw `.onion` / `.b32.i2p` addresses carry NO cryptographic binding to
+    /// an Ed25519 identity, so the returned `node_id` is a BLAKE3 hash of the
+    /// address string — a placeholder, not the peer's real identity (CR-22).
+    /// Callers must re-key the peer entry to the real `NodeId` from the
+    /// peer's first signed beacon/handshake over the link; see
+    /// [`MeshInvite::node_id_is_unverified_placeholder`]. Only `aether://`
+    /// URIs carry a verified identity.
     pub fn from_uri(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -167,12 +175,15 @@ impl MeshInvite {
             });
         }
 
-        // Raw Tor v3 .onion address
+        // Raw Tor v3 .onion address. The node_id is a BLAKE3 placeholder
+        // (CR-22): no binding exists between an onion address and an Ed25519
+        // identity until the peer's first signed envelope arrives over the link.
         if trimmed.ends_with(".onion") {
             let node_id = *blake3::hash(trimmed.as_bytes()).as_bytes();
+            let alias_prefix: String = trimmed.chars().take(8).collect();
             return Ok(Self {
                 node_id,
-                alias: format!("onion-{}", &trimmed[..trimmed.len().min(8)]),
+                alias: format!("onion-{alias_prefix}"),
                 endpoints: OverlayEndpoints {
                     onion_v3: Some(trimmed.to_string()),
                     ..Default::default()
@@ -180,12 +191,14 @@ impl MeshInvite {
             });
         }
 
-        // Raw I2P .b32.i2p or full base64 I2P destination (>= 512 chars)
+        // Raw I2P .b32.i2p or full base64 I2P destination (>= 512 chars).
+        // Same placeholder-node_id caveat as the raw .onion branch (CR-22).
         if trimmed.ends_with(".b32.i2p") || trimmed.ends_with(".i2p") || trimmed.len() >= 512 {
             let node_id = *blake3::hash(trimmed.as_bytes()).as_bytes();
+            let alias_prefix: String = trimmed.chars().take(8).collect();
             return Ok(Self {
                 node_id,
-                alias: format!("i2p-{}", &trimmed[..trimmed.len().min(8)]),
+                alias: format!("i2p-{alias_prefix}"),
                 endpoints: OverlayEndpoints {
                     i2p_dest: Some(trimmed.to_string()),
                     ..Default::default()
@@ -194,6 +207,20 @@ impl MeshInvite {
         }
 
         bail!("unrecognized invite format: expected aether://..., *.onion, or *.b32.i2p")
+    }
+
+    /// True when this invite's `node_id` is the unverified BLAKE3-of-address
+    /// placeholder produced for a raw `.onion` / `.b32.i2p` invite (CR-22).
+    /// Such an id must never be trusted as the peer's identity: re-key the
+    /// peer entry from the sender id of the peer's first signed envelope.
+    pub fn node_id_is_unverified_placeholder(&self) -> bool {
+        if let Some(o) = &self.endpoints.onion_v3 {
+            return self.node_id == *blake3::hash(o.as_bytes()).as_bytes();
+        }
+        if let Some(i) = &self.endpoints.i2p_dest {
+            return self.node_id == *blake3::hash(i.as_bytes()).as_bytes();
+        }
+        false
     }
 }
 
@@ -233,6 +260,10 @@ pub enum Payload {
     /// Noise XX handshake step (1, 2, or 3).
     NoiseHandshake { step: u8, data: Vec<u8> },
     /// End-to-end encrypted direct message or signed public mesh room payload.
+    /// For a direct message (`recipient.is_some()`), `channel` MUST be empty:
+    /// the real channel travels inside the Noise ciphertext as
+    /// `postcard::to_allocvec(&(channel, text))` (CR-17). For a public
+    /// broadcast the channel is public by design and `ciphertext` is raw text.
     EncryptedMessage {
         channel: String,
         ciphertext: Vec<u8>,
@@ -244,6 +275,11 @@ pub enum Payload {
         host_score: u16,
     },
     /// Wi-Fi credentials for SoftAP/Direct fallback (encrypted in Noise session when established).
+    ///
+    /// LEGACY / UNSAFE: this variant carries the SSID/passphrase in cleartext
+    /// inside a merely-signed envelope. It is retained only so old envelopes
+    /// still decode; the engine NEVER sends it and NEVER acts on a received
+    /// one (CR-01/CR-19). Use `WifiCredentialsEncrypted` instead.
     WifiCredentials {
         session_id: u64,
         mode: WifiLinkMode,
@@ -261,6 +297,25 @@ pub enum Payload {
         chunk_index: u32,
         total_chunks: u32,
         data: Vec<u8>,
+    },
+    /// Wi-Fi credentials encrypted with the recipient's established Noise
+    /// session (CR-01). `ciphertext` is the Noise encryption of
+    /// `postcard::to_allocvec(&(mode, ssid, passphrase, host_ip, quic_port))`.
+    /// Senders must refuse to send this without an established session and
+    /// must never fall back to BLE broadcast for it.
+    WifiCredentialsEncrypted {
+        session_id: u64,
+        ciphertext: Vec<u8>,
+    },
+    /// Direct (non-broadcast) file chunk encrypted with the recipient's
+    /// established Noise session (CR-02/CR-17). `ciphertext` is the Noise
+    /// encryption of `postcard::to_allocvec(&(file_name, data))`, so neither
+    /// file contents nor the file name are visible to relays.
+    EncryptedFileChunk {
+        file_hash: [u8; 32],
+        chunk_index: u32,
+        total_chunks: u32,
+        ciphertext: Vec<u8>,
     },
 }
 
@@ -339,6 +394,11 @@ struct PendingBleTransfer {
     updated_at: Instant,
 }
 
+/// Maximum number of distinct in-flight BLE transfers (CR-08). Any peer can
+/// mint cheap identities, so this map must stay bounded; the oldest partial
+/// transfer is evicted when full.
+pub const MAX_PENDING_BLE_TRANSFERS: usize = 64;
+
 pub struct BleReassembler {
     pending: HashMap<u32, PendingBleTransfer>,
 }
@@ -356,6 +416,10 @@ impl BleReassembler {
         }
     }
 
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
     pub fn push(&mut self, raw_frame: &[u8]) -> Result<Option<Vec<u8>>> {
         let frame: BleFrame = postcard::from_bytes(raw_frame)?;
         if frame.total == 0 || frame.seq >= frame.total {
@@ -364,6 +428,21 @@ impl BleReassembler {
         // Evict stale partial transfers older than 20 seconds.
         self.pending
             .retain(|_, tr| tr.updated_at.elapsed().as_secs() < 20);
+
+        // Bound distinct in-flight transfers (CR-08): evict the stalest entry
+        // when a new transfer_id arrives at capacity.
+        if !self.pending.contains_key(&frame.transfer_id)
+            && self.pending.len() >= MAX_PENDING_BLE_TRANSFERS
+        {
+            if let Some(oldest) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, tr)| tr.updated_at)
+                .map(|(id, _)| *id)
+            {
+                self.pending.remove(&oldest);
+            }
+        }
 
         let entry = self
             .pending
@@ -421,7 +500,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
+    // CR-14: byte-index slicing below panics on non-ASCII input; reject it first.
+    if !s.is_ascii() || s.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
