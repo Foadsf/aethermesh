@@ -251,6 +251,59 @@ impl MeshEngine {
             .copied()
     }
 
+    /// Resolves a peer by exact/case-insensitive alias or hex NodeId prefix.
+    pub async fn resolve_peer(&self, query: &str) -> Option<NodeId> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let st = self.state.lock().await;
+        if let Some((id, _)) = st
+            .peers
+            .iter()
+            .find(|(_, p)| p.alias.eq_ignore_ascii_case(&q))
+        {
+            return Some(*id);
+        }
+        st.peers
+            .keys()
+            .find(|id| hex_encode(*id).starts_with(&q))
+            .copied()
+    }
+
+    /// Returns a snapshot of all currently active peers.
+    pub async fn peers(&self) -> Vec<PeerView> {
+        self.state.lock().await.peers.values().cloned().collect()
+    }
+
+    /// True if an E2E Noise XX transport session is established with `peer`.
+    pub async fn has_noise_session(&self, peer: &NodeId) -> bool {
+        self.state.lock().await.crypto.is_established(peer)
+    }
+
+    /// Returns the current aggregate status counts.
+    pub async fn status(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let st = self.state.lock().await;
+        match compute_status(&st) {
+            MeshEvent::StatusChanged {
+                nearby_peers,
+                lan_links,
+                wifi_p2p_links,
+                tor_links,
+                i2p_links,
+                queued_bundles,
+            } => (
+                nearby_peers,
+                lan_links,
+                wifi_p2p_links,
+                tor_links,
+                i2p_links,
+                queued_bundles,
+            ),
+            _ => (0, 0, 0, 0, 0, 0),
+        }
+    }
+
     pub async fn ingest_ble_fragment(&self, raw_chunk: &[u8]) -> Result<()> {
         let complete = {
             let mut st = self.state.lock().await;

@@ -1,0 +1,33 @@
+[package]
+name = "mesh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless Linux/POSIX CLI & daemon for AetherMesh P2P messaging and agent automation."
+
+[[bin]]
+name = "aethermesh-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+clap.workspace = true
+mesh-core = { path = "../mesh-core", default-features = false }
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mesh-transports = { path = "../mesh-transports", optional = true }
+
+[features]
+default = ["tor", "i2p", "ble"]
+tor = ["mesh-core/tor"]
+i2p = ["mesh-core/i2p"]
+ble = ["dep:mesh-transports"]

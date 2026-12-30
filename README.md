@@ -35,7 +35,8 @@ aethermesh/
 ├── crates/
 │   ├── mesh-core/                 # Layer 1: wire, Ed25519+Noise XX, DTN engine, QUIC, LAN, Tor, I2P
 │   ├── mesh-transports/           # Layer 2 (Desktop): Linux BlueZ/wpa_supplicant + Windows WinRT
-│   └── mesh-ffi/                  # Layer 3: flutter_rust_bridge v2 async stream & command API
+│   ├── mesh-ffi/                  # Layer 3: flutter_rust_bridge v2 async stream & command API
+│   └── mesh-cli/                  # Headless Linux/POSIX CLI & daemon (`aethermesh-cli`) for SBCs/bots
 ├── tools/
 │   └── win-monolith/              # 100% FLOSS pure-Rust Windows portable SFX bundler
 ├── app/                           # Layer 4: Adaptive touch-first Android & desktop Flutter GUI
@@ -124,6 +125,45 @@ cargo install --locked flutter_rust_bridge_codegen@2.13.0 cargo-ndk
 ```bash
 ./scripts/codegen.sh
 cargo test --workspace
+```
+
+### Headless Linux CLI & Daemon (`aethermesh-cli` for x86-64 & aarch64 SBCs)
+
+Build the headless CLI/daemon (works on x86-64 desktops and aarch64 SBCs such as Radxa Dragon Q6A):
+
+```bash
+# Full stack (LAN QUIC + BLE + Tor v3 + I2P)
+cargo build -p mesh-cli --release
+
+# Lightweight headless build (LAN QUIC + Tor v3, zero D-Bus/OpenSSL deps)
+cargo build -p mesh-cli --release --no-default-features --features tor
+```
+
+Run the persistent daemon (with verbose logging via `-v`/`-vv`, `--log-level`, or `AETHERMESH_LOG=debug`):
+
+```bash
+aethermesh-cli -v daemon --alias q6a-bot --tor
+```
+
+Send messages, pipe command output, or stream replies as NDJSON:
+
+```bash
+# Broadcast to mesh room (reads text from argument or piped stdin)
+aethermesh-cli send --channel nearby "SBC health check OK"
+~/grok-mvp/bin/q6a-report | aethermesh-cli send --channel nearby --stdin
+
+# End-to-end encrypted direct message to a peer alias or hex ID prefix
+aethermesh-cli send --to foad-phone "Alert: NVMe temp 68C"
+
+# Stream incoming messages as NDJSON (or wait for one reply with timeout)
+aethermesh-cli listen --json
+aethermesh-cli listen --json --once --timeout 60
+
+# Inspect status, peers, or shareable aether:// invite URI (for Android QR/Add Peer)
+aethermesh-cli status --json
+aethermesh-cli peers --json
+aethermesh-cli invite
+aethermesh-cli connect 192.168.1.42:41777
 ```
 
 ### Build Monolithic Linux Executable or Android APKs

@@ -22,6 +22,7 @@ pub struct InboundQuicPacket {
     pub raw: Vec<u8>,
     pub kind: LinkKind,
     pub remote_addr: SocketAddr,
+    pub conn: quinn::Connection,
 }
 
 struct PeerConn {
@@ -33,7 +34,34 @@ struct PeerConn {
 pub struct QuicPlane {
     endpoint: Endpoint,
     client_cfg: ClientConfig,
+    inbound_tx: mpsc::Sender<InboundQuicPacket>,
     conns: RwLock<HashMap<NodeId, PeerConn>>,
+}
+
+fn spawn_conn_reader(
+    conn: quinn::Connection,
+    kind: LinkKind,
+    remote_addr: SocketAddr,
+    tx: mpsc::Sender<InboundQuicPacket>,
+) {
+    tokio::spawn(async move {
+        while let Ok((_send, mut recv)) = conn.accept_bi().await {
+            if let Ok(buf) = recv.read_to_end(MAX_STREAM_FRAME_BYTES).await {
+                if tx
+                    .send(InboundQuicPacket {
+                        raw: buf,
+                        kind,
+                        remote_addr,
+                        conn: conn.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 impl QuicPlane {
@@ -67,6 +95,7 @@ impl QuicPlane {
         let plane = Arc::new(Self {
             endpoint,
             client_cfg,
+            inbound_tx: inbound_tx.clone(),
             conns: RwLock::new(HashMap::new()),
         });
 
@@ -78,17 +107,7 @@ impl QuicPlane {
                     if let Ok(conn) = incoming.await {
                         let remote_addr = conn.remote_address();
                         let kind = classify_link_kind(&remote_addr);
-                        while let Ok((_send, mut recv)) = conn.accept_bi().await {
-                            if let Ok(buf) = recv.read_to_end(MAX_STREAM_FRAME_BYTES).await {
-                                let _ = tx
-                                    .send(InboundQuicPacket {
-                                        raw: buf,
-                                        kind,
-                                        remote_addr,
-                                    })
-                                    .await;
-                            }
-                        }
+                        spawn_conn_reader(conn, kind, remote_addr, tx);
                     }
                 });
             }
@@ -120,6 +139,7 @@ impl QuicPlane {
                 if let Ok(Ok(conn)) =
                     tokio::time::timeout(std::time::Duration::from_secs(3), connecting).await
                 {
+                    spawn_conn_reader(conn.clone(), kind, addr, self.inbound_tx.clone());
                     self.conns
                         .write()
                         .await
@@ -129,6 +149,30 @@ impl QuicPlane {
             }
         }
         bail!("could not establish QUIC connection to peer")
+    }
+
+    /// Associates a live QUIC connection with a verified peer `NodeId` so replies flow
+    /// bidirectionally over a single connection (including manual dials, localhost, and
+    /// asymmetric NAT/firewalls) and replaces any temporary placeholder key for the same link.
+    pub async fn register_peer_conn(
+        &self,
+        peer: NodeId,
+        conn: quinn::Connection,
+        kind: LinkKind,
+        addr: SocketAddr,
+    ) {
+        if conn.close_reason().is_some() {
+            return;
+        }
+        let mut guard = self.conns.write().await;
+        let stable_id = conn.stable_id();
+        guard.retain(|id, p| *id == peer || p.conn.stable_id() != stable_id);
+        let keep_existing = guard
+            .get(&peer)
+            .is_some_and(|p| p.conn.close_reason().is_none() && p.kind >= kind);
+        if !keep_existing {
+            guard.insert(peer, PeerConn { conn, kind, addr });
+        }
     }
 
     pub async fn connect_peer(
@@ -332,5 +376,62 @@ impl rustls::client::danger::ServerCertVerifier for P2pSelfSignedVerifier {
             rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
             rustls::SignatureScheme::RSA_PSS_SHA256,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bidirectional_quic_connection_reuse_and_rekeying() {
+        let (tx_a, mut rx_a) = mpsc::channel(16);
+        let (tx_b, mut rx_b) = mpsc::channel(16);
+        let plane_a = QuicPlane::bind_dual_stack(0, tx_a).unwrap();
+        let plane_b = QuicPlane::bind_dual_stack(0, tx_b).unwrap();
+        let addr_b = SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            plane_b.local_addr().unwrap().port(),
+        );
+
+        let temp_id = [0xAAu8; 32];
+        let real_a = [0x11u8; 32];
+        let real_b = [0x22u8; 32];
+
+        // Node A dials Node B using a temporary manual placeholder ID.
+        plane_a
+            .ensure_connected(temp_id, &[addr_b], LinkKind::LanWifi)
+            .await
+            .unwrap();
+        plane_a
+            .send_envelope(temp_id, b"hello-from-a")
+            .await
+            .unwrap();
+
+        // Node B receives the frame, registers A's inbound connection under real_a, and replies on it.
+        let pkt_at_b = tokio::time::timeout(Duration::from_secs(3), rx_b.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt_at_b.raw, b"hello-from-a");
+        plane_b
+            .register_peer_conn(real_a, pkt_at_b.conn, pkt_at_b.kind, pkt_at_b.remote_addr)
+            .await;
+        plane_b
+            .send_envelope(real_a, b"reply-from-b")
+            .await
+            .unwrap();
+
+        // Node A receives the reply on its outbound connection and rekeys temp_id -> real_b.
+        let pkt_at_a = tokio::time::timeout(Duration::from_secs(3), rx_a.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt_at_a.raw, b"reply-from-b");
+        plane_a
+            .register_peer_conn(real_b, pkt_at_a.conn, pkt_at_a.kind, pkt_at_a.remote_addr)
+            .await;
+        assert!(plane_a.has_healthy_link(real_b, LinkKind::LanWifi).await);
+        assert!(!plane_a.has_healthy_link(temp_id, LinkKind::LanWifi).await);
     }
 }

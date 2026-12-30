@@ -432,9 +432,17 @@ pub async fn start_mesh(
 
     // 2. Feed inbound LAN + P2P QUIC packets directly into MeshEngine.
     let quic_eng = engine.clone();
+    let quic_reg = quic.clone();
     let quic_log_tx = ui_tx.clone();
     tokio::spawn(async move {
         while let Some(pkt) = quic_in_rx.recv().await {
+            if let Ok(env) = mesh_core::wire::MeshEnvelope::decode(&pkt.raw) {
+                if mesh_core::crypto::NodeIdentity::verify_envelope(&env).is_ok() {
+                    quic_reg
+                        .register_peer_conn(env.sender, pkt.conn.clone(), pkt.kind, pkt.remote_addr)
+                        .await;
+                }
+            }
             if let Err(err) = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
                 emit_log(
                     &quic_log_tx,

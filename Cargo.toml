@@ -4,6 +4,7 @@ members = [
     "crates/mesh-core",
     "crates/mesh-transports",
     "crates/mesh-ffi",
+    "crates/mesh-cli",
     "tools/win-monolith",
 ]
 
@@ -28,6 +29,7 @@ arti-client = { version = "0.48.0", default-features = false, features = [
 async-trait = "0.1"
 blake3 = "1.5"
 bytes = "1.7"
+clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "serde"] }
 emissary-core = "0.4.0"
 emissary-util = "0.4.0"
@@ -52,6 +54,7 @@ tor-cell = "0.48.0"
 tor-hsservice = "0.48.0"
 tor-rtcompat = "0.48.0"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = "1.11"
 yosemite = "0.7.0"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

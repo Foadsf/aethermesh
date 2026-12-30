@@ -15,8 +15,8 @@ void main() {
   test(
     'androidPermissionSpecForSdk never requests API-33 permissions on Android 12 or API-31 permissions on Android <= 11',
     () {
-      // Android 10 & 11 (API 29-30): legacy BT is install-time; only locationWhenInUse is runtime.
-      for (final sdk in [29, 30]) {
+      // Android 9, 10 & 11 (API 28-30): legacy BT is install-time; only locationWhenInUse is runtime.
+      for (final sdk in [28, 29, 30]) {
         final spec = androidPermissionSpecForSdk(sdk);
         expect(spec.required, contains(Permission.locationWhenInUse));
         expect(spec.required, isNot(contains(Permission.bluetoothScan)));
@@ -39,8 +39,8 @@ void main() {
         expect(spec.optional, isNot(contains(Permission.nearbyWifiDevices)));
       }
 
-      // Android 13+ (API 33-35): BLE required, NEARBY_WIFI_DEVICES optional (non-blocking).
-      for (final sdk in [33, 34, 35]) {
+      // Android 13-16 (API 33-36, e.g. SM-N950F LineageOS): BLE required, NEARBY_WIFI_DEVICES optional.
+      for (final sdk in [33, 34, 35, 36]) {
         final spec = androidPermissionSpecForSdk(sdk);
         expect(
           spec.required,
@@ -55,8 +55,87 @@ void main() {
     },
   );
 
+  test(
+    'resolveAndroidPermissionOutcome escalates silent OS no-op denials to Settings',
+    () {
+      final spec = androidPermissionSpecForSdk(31);
+
+      // Case 1: All required granted -> ready, no settings escalation.
+      final granted = resolveAndroidPermissionOutcome(
+        sdkInt: 31,
+        requiredPermissions: spec.required,
+        statuses: {
+          Permission.bluetoothScan: PermissionStatus.granted,
+          Permission.bluetoothAdvertise: PermissionStatus.granted,
+          Permission.bluetoothConnect: PermissionStatus.granted,
+        },
+        requestedFromOs: true,
+        elapsedMs: 1200,
+        requestAttempts: 1,
+      );
+      expect(granted.granted, isTrue);
+      expect(granted.shouldOpenSettings, isFalse);
+      expect(granted.detail, isNull);
+
+      // Case 2: User tapped Deny in OS dialog (slow response + rationale=true) -> stays on Allow.
+      final softDeny = resolveAndroidPermissionOutcome(
+        sdkInt: 31,
+        requiredPermissions: spec.required,
+        statuses: {
+          Permission.bluetoothScan: PermissionStatus.denied,
+          Permission.bluetoothAdvertise: PermissionStatus.denied,
+          Permission.bluetoothConnect: PermissionStatus.denied,
+        },
+        requestedFromOs: true,
+        elapsedMs: 950,
+        requestAttempts: 1,
+        nativeRationale: const {'BLUETOOTH_SCAN': true},
+      );
+      expect(softDeny.granted, isFalse);
+      expect(softDeny.shouldOpenSettings, isFalse);
+
+      // Case 3: Silent OS suppression (returns denied in 18ms with no rationale) -> MUST route to Settings!
+      final silentNoOp = resolveAndroidPermissionOutcome(
+        sdkInt: 31,
+        requiredPermissions: spec.required,
+        statuses: {
+          Permission.bluetoothScan: PermissionStatus.denied,
+          Permission.bluetoothAdvertise: PermissionStatus.denied,
+          Permission.bluetoothConnect: PermissionStatus.denied,
+        },
+        requestedFromOs: true,
+        elapsedMs: 18,
+        requestAttempts: 1,
+        nativeRationale: const {
+          'BLUETOOTH_SCAN': false,
+          'BLUETOOTH_ADVERTISE': false,
+          'BLUETOOTH_CONNECT': false,
+        },
+      );
+      expect(silentNoOp.granted, isFalse);
+      expect(silentNoOp.shouldOpenSettings, isTrue);
+      expect(silentNoOp.detail, contains('open App Settings'));
+
+      // Case 4: Repeated denial (attempt #2 with no rationale) -> routes to Settings.
+      final repeatDeny = resolveAndroidPermissionOutcome(
+        sdkInt: 35,
+        requiredPermissions: spec.required,
+        statuses: {
+          Permission.bluetoothScan: PermissionStatus.denied,
+          Permission.bluetoothAdvertise: PermissionStatus.granted,
+          Permission.bluetoothConnect: PermissionStatus.granted,
+        },
+        requestedFromOs: true,
+        elapsedMs: 600,
+        requestAttempts: 2,
+      );
+      expect(repeatDeny.granted, isFalse);
+      expect(repeatDeny.shouldOpenSettings, isTrue);
+    },
+  );
+
   testWidgets(
-    'MeshShell renders empty mesh state, sends local message, and opens verbose debug logs',
+    'MeshShell renders empty mesh state, sends local message, and opens verbose debug logs directly from AppBar',
     (tester) async {
       await tester.pumpWidget(const AetherMeshApp(autoBoot: false));
       await tester.pump();
@@ -70,16 +149,15 @@ void main() {
 
       expect(find.text('Hello offline mesh'), findsOneWidget);
 
-      // Open Radio Power sheet -> Debug Logs sheet
-      await tester.tap(find.byTooltip('Radio power & overlays'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
-      await tester.ensureVisible(find.text('Debug Logs'));
-      await tester.tap(find.text('Debug Logs'));
+      // Open Verbose Debug Logs directly from AppBar terminal button
+      await tester.tap(find.byTooltip('Verbose debug logs'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
 
       expect(find.text('Verbose Debug Logs'), findsOneWidget);
+      expect(find.text('Export'), findsOneWidget);
+      expect(find.text('Copy'), findsOneWidget);
+      expect(find.text('ERROR'), findsOneWidget);
     },
   );
 }
