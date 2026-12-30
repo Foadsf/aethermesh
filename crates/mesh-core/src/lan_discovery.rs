@@ -23,27 +23,32 @@ pub struct DiscoveredLanPeer {
 }
 
 /// Enumerates all active, non-loopback local addresses for QUIC reachability on router/AP/extender
-/// and wired Ethernet interfaces.
+/// and wired Ethernet interfaces. IPv4 comes first; unscoped IPv6 link-local (`fe80::`) is skipped
+/// because a remote peer cannot dial it without knowing its local interface scope ID.
 pub fn local_lan_quic_addrs(quic_port: u16) -> Vec<SocketAddr> {
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut v4_out = Vec::new();
+    let mut v6_out = Vec::new();
     for iface in ifaces {
         if iface.is_loopback() {
             continue;
         }
         match iface.addr {
             IfAddr::V4(v4) if !v4.ip.is_link_local() => {
-                out.push(SocketAddr::new(IpAddr::V4(v4.ip), quic_port));
+                v4_out.push(SocketAddr::new(IpAddr::V4(v4.ip), quic_port));
             }
-            IfAddr::V6(v6) if !v6.ip.is_unspecified() => {
-                out.push(SocketAddr::new(IpAddr::V6(v6.ip), quic_port));
+            IfAddr::V6(v6)
+                if !v6.ip.is_unspecified() && (v6.ip.segments()[0] & 0xffc0) != 0xfe80 =>
+            {
+                v6_out.push(SocketAddr::new(IpAddr::V6(v6.ip), quic_port));
             }
             _ => {}
         }
     }
-    out
+    v4_out.extend(v6_out);
+    v4_out
 }
 
 /// Triple-redundant infrastructure Wi-Fi / LAN discovery:
@@ -99,11 +104,24 @@ impl LanDiscovery {
                                     .unwrap_or("lan-peer")
                                     .to_string();
                                 let port = info.get_port();
-                                let addrs: Vec<SocketAddr> = info
-                                    .get_addresses()
-                                    .iter()
-                                    .map(|scoped| SocketAddr::new(scoped.to_ip_addr(), port))
-                                    .collect();
+                                let mut v4_addrs = Vec::new();
+                                let mut v6_addrs = Vec::new();
+                                for scoped in info.get_addresses() {
+                                    match scoped.to_ip_addr() {
+                                        IpAddr::V4(ip) if !ip.is_link_local() => {
+                                            v4_addrs.push(SocketAddr::new(IpAddr::V4(ip), port));
+                                        }
+                                        IpAddr::V6(ip)
+                                            if !ip.is_unspecified()
+                                                && (ip.segments()[0] & 0xffc0) != 0xfe80 =>
+                                        {
+                                            v6_addrs.push(SocketAddr::new(IpAddr::V6(ip), port));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                v4_addrs.extend(v6_addrs);
+                                let addrs = v4_addrs;
                                 if !addrs.is_empty() {
                                     let _ = tx
                                         .send(DiscoveredLanPeer {

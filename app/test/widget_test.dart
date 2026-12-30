@@ -160,4 +160,61 @@ void main() {
       expect(find.text('ERROR'), findsOneWidget);
     },
   );
+
+  test(
+    'resolveIncomingMessageChannel routes all direct message formats to sender thread while keeping public rooms',
+    () {
+      const senderId =
+          '818382c92592964e591dbb2bc1399319343a12336d7a6b5fbf7b3f7797a2953f';
+      const myId =
+          'f2dc6b1971819d6d5bbaf9266f59dc96594c3e22a87f0372057af04875a3d90e';
+
+      // New core sends senderId directly
+      expect(
+        resolveIncomingMessageChannel(
+          fromIdHex: senderId,
+          channel: senderId,
+          myNodeIdHex: myId,
+        ),
+        senderId,
+      );
+
+      // Legacy peer sends receiver's own NodeId in channel -> MUST still map to senderId!
+      expect(
+        resolveIncomingMessageChannel(
+          fromIdHex: senderId,
+          channel: myId,
+          myNodeIdHex: myId,
+        ),
+        senderId,
+      );
+
+      // Even before myNodeIdHex is loaded, any 64-hex channel maps to senderId
+      expect(
+        resolveIncomingMessageChannel(
+          fromIdHex: senderId,
+          channel: myId,
+        ),
+        senderId,
+      );
+
+      // Public broadcast rooms remain untouched
+      expect(
+        resolveIncomingMessageChannel(
+          fromIdHex: senderId,
+          channel: 'nearby',
+          myNodeIdHex: myId,
+        ),
+        'nearby',
+      );
+      expect(
+        resolveIncomingMessageChannel(
+          fromIdHex: senderId,
+          channel: 'alerts',
+          myNodeIdHex: myId,
+        ),
+        'alerts',
+      );
+    },
+  );
 }

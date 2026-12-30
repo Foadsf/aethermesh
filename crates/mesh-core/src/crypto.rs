@@ -81,8 +81,13 @@ impl NodeIdentity {
     }
 }
 
+use std::time::{Duration, Instant};
+
 pub enum PeerSession {
-    Handshaking(Box<HandshakeState>),
+    Handshaking {
+        state: Box<HandshakeState>,
+        started_at: Instant,
+    },
     Established(Box<TransportState>),
 }
 
@@ -108,8 +113,29 @@ impl CryptoManager {
         self.sessions.contains_key(peer)
     }
 
+    /// True if a transport session is established OR a handshake is still fresh (< `timeout`).
+    pub fn has_active_session(&self, peer: &NodeId, timeout: Duration) -> bool {
+        match self.sessions.get(peer) {
+            Some(PeerSession::Established(_)) => true,
+            Some(PeerSession::Handshaking { started_at, .. }) => started_at.elapsed() < timeout,
+            None => false,
+        }
+    }
+
     pub fn is_established(&self, peer: &NodeId) -> bool {
         matches!(self.sessions.get(peer), Some(PeerSession::Established(_)))
+    }
+
+    /// True if a Noise XX handshake is currently in flight and younger than `max_age`.
+    pub fn is_handshaking_fresh(&self, peer: &NodeId, max_age: Duration) -> bool {
+        matches!(
+            self.sessions.get(peer),
+            Some(PeerSession::Handshaking { started_at, .. }) if started_at.elapsed() < max_age
+        )
+    }
+
+    pub fn remove_session(&mut self, peer: &NodeId) {
+        self.sessions.remove(peer);
     }
 
     pub fn start_handshake(&mut self, peer: NodeId) -> Result<Vec<u8>> {
@@ -119,23 +145,44 @@ impl CryptoManager {
         let mut buf = vec![0u8; NOISE_HANDSHAKE_BUF];
         let len = hs.write_message(&[], &mut buf)?;
         buf.truncate(len);
-        self.sessions
-            .insert(peer, PeerSession::Handshaking(Box::new(hs)));
+        self.sessions.insert(
+            peer,
+            PeerSession::Handshaking {
+                state: Box::new(hs),
+                started_at: Instant::now(),
+            },
+        );
         Ok(buf)
     }
 
     pub fn process_handshake(&mut self, peer: NodeId, incoming: &[u8]) -> Result<Option<Vec<u8>>> {
-        if !self.sessions.contains_key(&peer) {
+        self.process_handshake_step(peer, 0, incoming)
+    }
+
+    /// Processes an authenticated Noise XX handshake payload. When `step == 1`, any previous
+    /// session for `peer` is replaced so a restarted peer can always re-establish E2E encryption.
+    pub fn process_handshake_step(
+        &mut self,
+        peer: NodeId,
+        step: u8,
+        incoming: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        if step == 1 || !self.sessions.contains_key(&peer) {
             let hs = Builder::new(NOISE_PATTERN.parse()?)
                 .local_private_key(self.identity.noise_private())?
                 .build_responder()?;
-            self.sessions
-                .insert(peer, PeerSession::Handshaking(Box::new(hs)));
+            self.sessions.insert(
+                peer,
+                PeerSession::Handshaking {
+                    state: Box::new(hs),
+                    started_at: Instant::now(),
+                },
+            );
         }
 
         let session = self.sessions.remove(&peer).unwrap();
         let mut hs = match session {
-            PeerSession::Handshaking(h) => h,
+            PeerSession::Handshaking { state, .. } => state,
             PeerSession::Established(t) => {
                 self.sessions.insert(peer, PeerSession::Established(t));
                 return Ok(None);
@@ -159,7 +206,13 @@ impl CryptoManager {
             self.sessions
                 .insert(peer, PeerSession::Established(Box::new(transport)));
         } else {
-            self.sessions.insert(peer, PeerSession::Handshaking(hs));
+            self.sessions.insert(
+                peer,
+                PeerSession::Handshaking {
+                    state: hs,
+                    started_at: Instant::now(),
+                },
+            );
         }
 
         Ok(reply)

@@ -131,13 +131,27 @@ impl QuicPlane {
         if self.has_healthy_link(peer, kind).await {
             return Ok(());
         }
-        for &addr in addrs {
+        // Prefer IPv4 addresses first and skip unscoped IPv6 link-local addresses (fe80:: with
+        // scope_id=0) which cannot be dialed and would otherwise stall connect attempts.
+        let mut ordered: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|a| match a {
+                SocketAddr::V6(v6) => {
+                    (v6.ip().segments()[0] & 0xffc0) != 0xfe80 || v6.scope_id() != 0
+                }
+                SocketAddr::V4(_) => true,
+            })
+            .collect();
+        ordered.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+
+        for addr in ordered {
             if let Ok(connecting) =
                 self.endpoint
                     .connect_with(self.client_cfg.clone(), addr, "aethermesh.local")
             {
                 if let Ok(Ok(conn)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(3), connecting).await
+                    tokio::time::timeout(std::time::Duration::from_secs(2), connecting).await
                 {
                     spawn_conn_reader(conn.clone(), kind, addr, self.inbound_tx.clone());
                     self.conns
@@ -153,7 +167,7 @@ impl QuicPlane {
 
     /// Associates a live QUIC connection with a verified peer `NodeId` so replies flow
     /// bidirectionally over a single connection (including manual dials, localhost, and
-    /// asymmetric NAT/firewalls) and replaces any temporary placeholder key for the same link.
+    /// asymmetric NAT/firewalls) and replaces any temporary placeholder key or stale link.
     pub async fn register_peer_conn(
         &self,
         peer: NodeId,
@@ -167,9 +181,9 @@ impl QuicPlane {
         let mut guard = self.conns.write().await;
         let stable_id = conn.stable_id();
         guard.retain(|id, p| *id == peer || p.conn.stable_id() != stable_id);
-        let keep_existing = guard
-            .get(&peer)
-            .is_some_and(|p| p.conn.close_reason().is_none() && p.kind >= kind);
+        let keep_existing = guard.get(&peer).is_some_and(|p| {
+            p.conn.close_reason().is_none() && (p.conn.stable_id() == stable_id || p.kind > kind)
+        });
         if !keep_existing {
             guard.insert(peer, PeerConn { conn, kind, addr });
         }
@@ -214,7 +228,20 @@ impl QuicPlane {
             .map(|p| p.conn.clone())
             .ok_or_else(|| anyhow!("no active QUIC link for peer"))?;
 
-        write_frame_bounded(&conn, raw).await
+        let stable_id = conn.stable_id();
+        let res = write_frame_bounded(&conn, raw).await;
+        if res.is_err() {
+            let mut guard = self.conns.write().await;
+            if guard
+                .get(&peer)
+                .is_some_and(|p| p.conn.stable_id() == stable_id)
+            {
+                if let Some(dead) = guard.remove(&peer) {
+                    dead.conn.close(0u32.into(), b"send failed");
+                }
+            }
+        }
+        res
     }
 
     /// Broadcasts a relayed or room envelope to all live LAN + P2P QUIC peers concurrently.

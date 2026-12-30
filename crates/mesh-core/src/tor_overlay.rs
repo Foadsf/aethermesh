@@ -8,9 +8,13 @@ use safelog::DisplayRedacted;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tor_hsservice::config::OnionServiceConfigBuilder;
 use tor_hsservice::{handle_rend_requests, RunningOnionService};
+
+const TOR_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+const TOR_DIAL_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Embedded pure-Rust Tor v3 Onion Service & client powered by Arti (`arti-client` + `tor-hsservice`).
 pub struct TorOverlay {
@@ -18,6 +22,7 @@ pub struct TorOverlay {
     _service: Arc<RunningOnionService>,
     onion_address: String,
     streams: RwLock<HashMap<NodeId, Arc<Mutex<DataStream>>>>,
+    dial_cooldowns: Mutex<HashMap<NodeId, Instant>>,
     inbound_tx: mpsc::Sender<InboundOverlayPacket>,
 }
 
@@ -73,6 +78,7 @@ impl TorOverlay {
             _service: service,
             onion_address,
             streams: RwLock::new(HashMap::new()),
+            dial_cooldowns: Mutex::new(HashMap::new()),
             inbound_tx: inbound_tx.clone(),
         });
 
@@ -114,12 +120,28 @@ impl TorOverlay {
     }
 
     /// Dials a peer's v3 `.onion` address over an isolated Tor circuit.
+    /// Deduplicates concurrent dials and applies a cooldown after failed attempts so unreachable
+    /// onion addresses never storm Tor circuits on every 5-second beacon.
     pub async fn ensure_connected(&self, peer: NodeId, onion_host: &str) -> Result<()> {
         if self.streams.read().await.contains_key(&peer) {
             return Ok(());
         }
+        {
+            let mut cds = self.dial_cooldowns.lock().await;
+            let now = Instant::now();
+            if cds.get(&peer).is_some_and(|&until| now < until) {
+                return Ok(());
+            }
+            cds.insert(peer, now + TOR_DIAL_COOLDOWN);
+        }
         let target = (onion_host, OVERLAY_VIRTUAL_PORT);
-        let stream = self.client.connect(target).await?;
+        let stream = match tokio::time::timeout(TOR_DIAL_TIMEOUT, self.client.connect(target)).await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => bail!("Tor dial to {onion_host} timed out"),
+        };
+        self.dial_cooldowns.lock().await.remove(&peer);
         let shared = Arc::new(Mutex::new(stream));
         self.streams.write().await.insert(peer, shared.clone());
 

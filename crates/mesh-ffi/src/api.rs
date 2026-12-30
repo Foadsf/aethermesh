@@ -100,7 +100,11 @@ struct OverlaySlots {
     #[cfg(feature = "i2p")]
     i2p: Option<Arc<I2pOverlay>>,
     tor_enabled: bool,
+    tor_ready: bool,
+    onion_address: Option<String>,
     i2p_enabled: bool,
+    i2p_ready: bool,
+    i2p_destination: Option<String>,
 }
 
 struct BridgeTransport {
@@ -314,11 +318,26 @@ pub async fn start_mesh(
     enable_garlic: bool,
     sink: StreamSink<UiEvent>,
 ) -> Result<()> {
+    // If Android recreated MainActivity inside the same process (e.g. after returning from App
+    // Settings or a config change), reuse the live MeshRuntime instead of spawning a duplicate
+    // engine or conflicting with Arti's exclusive state lock.
+    if let Some(rt) = RUNTIME.get() {
+        emit_log(
+            &rt.ui_tx,
+            "INFO",
+            "core",
+            "Re-attaching UI stream to existing MeshRuntime".into(),
+        );
+        spawn_ui_forwarder(rt.clone(), sink);
+        let _ = rt.engine.broadcast_beacon().await;
+        return Ok(());
+    }
+
     let data_path = PathBuf::from(&data_dir);
     let identity = Arc::new(load_or_create_identity(&data_path)?);
     let peer_book = Arc::new(Mutex::new(PeerBook::load(&data_path)?));
 
-    let (ui_tx, mut ui_rx) = broadcast::channel(256);
+    let (ui_tx, _ui_rx_init) = broadcast::channel(256);
     let (quic_in_tx, mut quic_in_rx) = mpsc::channel::<InboundQuicPacket>(256);
     let (overlay_in_tx, mut overlay_in_rx) = mpsc::channel::<InboundOverlayPacket>(256);
 
@@ -348,7 +367,11 @@ pub async fn start_mesh(
         #[cfg(feature = "i2p")]
         i2p: None,
         tor_enabled: enable_tor,
+        tor_ready: false,
+        onion_address: None,
         i2p_enabled: enable_garlic,
+        i2p_ready: false,
+        i2p_destination: None,
     }));
 
     let transport = Arc::new(BridgeTransport {
@@ -436,11 +459,16 @@ pub async fn start_mesh(
     let quic_log_tx = ui_tx.clone();
     tokio::spawn(async move {
         while let Some(pkt) = quic_in_rx.recv().await {
+            let mut newly_seen = false;
             if let Ok(env) = mesh_core::wire::MeshEnvelope::decode(&pkt.raw) {
                 if mesh_core::crypto::NodeIdentity::verify_envelope(&env).is_ok() {
+                    let already_known = quic_reg.has_healthy_link(env.sender, pkt.kind).await;
                     quic_reg
                         .register_peer_conn(env.sender, pkt.conn.clone(), pkt.kind, pkt.remote_addr)
                         .await;
+                    if !already_known {
+                        newly_seen = true;
+                    }
                 }
             }
             if let Err(err) = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
@@ -450,6 +478,8 @@ pub async fn start_mesh(
                     "quic",
                     format!("Rejected QUIC packet from {}: {err}", pkt.remote_addr),
                 );
+            } else if newly_seen {
+                let _ = quic_eng.broadcast_beacon().await;
             }
         }
     });
@@ -588,12 +618,69 @@ pub async fn start_mesh(
     });
 
     // 7. Forward MeshEngine events + radio commands to Flutter StreamSink.
-    let mut eng_rx = engine.subscribe();
-    let book_persist = peer_book;
+    spawn_ui_forwarder(runtime, sink);
+
+    Ok(())
+}
+
+fn spawn_ui_forwarder(rt: Arc<MeshRuntime>, sink: StreamSink<UiEvent>) {
+    let mut eng_rx = rt.engine.subscribe();
+    let mut ui_rx = rt.ui_tx.subscribe();
+    let book_persist = rt.peer_book.clone();
     tokio::spawn(async move {
+        // Push initial state snapshot so a newly attached UI immediately sees existing peers & status.
+        for p in rt.engine.peers().await {
+            if sink
+                .add(UiEvent::PeerUpdated(UiPeer {
+                    id_hex: hex_encode(&p.node_id),
+                    alias: p.alias,
+                    link_tier: p.link_kind.as_u8(),
+                    onion_address: p.overlay.onion_v3,
+                    garlic_destination: p.overlay.i2p_dest,
+                }))
+                .is_err()
+            {
+                return;
+            }
+        }
+        let (peers, lan_links, direct_wifi_links, tor_links, garlic_links, queued) =
+            rt.engine.status().await;
+        if sink
+            .add(UiEvent::Status {
+                peers: peers as u32,
+                lan_links: lan_links as u32,
+                direct_wifi_links: direct_wifi_links as u32,
+                tor_links: tor_links as u32,
+                garlic_links: garlic_links as u32,
+                queued: queued as u32,
+            })
+            .is_err()
+        {
+            return;
+        }
+        {
+            let slots = rt.overlays.read().await;
+            if slots.tor_ready {
+                let _ = sink.add(UiEvent::TorStatus {
+                    ready: true,
+                    progress_pct: 100,
+                    message: "Tor v3 onion ready".into(),
+                    onion_address: slots.onion_address.clone(),
+                });
+            }
+            if slots.i2p_ready {
+                let _ = sink.add(UiEvent::GarlicStatus {
+                    ready: true,
+                    message: "I2P garlic tunnels ready".into(),
+                    destination: slots.i2p_destination.clone(),
+                });
+            }
+        }
+
         loop {
             tokio::select! {
-                Ok(ev) = eng_rx.recv() => {
+                ev = eng_rx.recv() => {
+                    let Ok(ev) = ev else { continue };
                     let mapped = match ev {
                         MeshEvent::PeerUpdated(p) => UiEvent::PeerUpdated(UiPeer {
                             id_hex: hex_encode(&p.node_id),
@@ -641,7 +728,8 @@ pub async fn start_mesh(
                         break;
                     }
                 }
-                Ok(cmd) = ui_rx.recv() => {
+                cmd = ui_rx.recv() => {
+                    let Ok(cmd) = cmd else { continue };
                     if sink.add(cmd).is_err() {
                         break;
                     }
@@ -649,8 +737,6 @@ pub async fn start_mesh(
             }
         }
     });
-
-    Ok(())
 }
 
 fn spawn_tor_bootstrap(rt: Arc<MeshRuntime>) {
@@ -672,7 +758,12 @@ fn spawn_tor_bootstrap(rt: Arc<MeshRuntime>) {
         match TorOverlay::start(&rt.data_dir, rt.overlay_in_tx.clone(), prog_tx).await {
             Ok(tor) => {
                 let onion = tor.onion_address().to_string();
-                rt.overlays.write().await.tor = Some(tor);
+                {
+                    let mut slots = rt.overlays.write().await;
+                    slots.tor = Some(tor);
+                    slots.tor_ready = true;
+                    slots.onion_address = Some(onion.clone());
+                }
                 let _ = rt.ui_tx.send(UiEvent::TorStatus {
                     ready: true,
                     progress_pct: 100,
@@ -714,7 +805,12 @@ fn spawn_i2p_bootstrap(rt: Arc<MeshRuntime>) {
         match I2pOverlay::start(&rt.data_dir, rt.overlay_in_tx.clone()).await {
             Ok(i2p) => {
                 let dest = i2p.local_destination().to_string();
-                rt.overlays.write().await.i2p = Some(i2p);
+                {
+                    let mut slots = rt.overlays.write().await;
+                    slots.i2p = Some(i2p);
+                    slots.i2p_ready = true;
+                    slots.i2p_destination = Some(dest.clone());
+                }
                 let _ = rt.ui_tx.send(UiEvent::GarlicStatus {
                     ready: true,
                     message: "I2P garlic tunnels ready".into(),
@@ -776,7 +872,44 @@ pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()
         .resolve_peer_by_hex_prefix(&peer_id_hex)
         .await
         .ok_or_else(|| anyhow!("unknown peer {peer_id_hex}"))?;
-    rt.engine.send_text(Some(peer_id), peer_id_hex, text).await
+    rt.engine
+        .ensure_noise_session(peer_id, Duration::from_secs(3))
+        .await?;
+    let full_hex = hex_encode(&peer_id);
+    rt.engine
+        .send_text(Some(peer_id), full_hex.clone(), text)
+        .await?;
+    emit_log(
+        &rt.ui_tx,
+        "INFO",
+        "mesh",
+        format!("Sent Noise-XX DM to {}..", &full_hex[..12]),
+    );
+    Ok(())
+}
+
+/// Updates this node's advertised alias at runtime and broadcasts an immediate beacon.
+pub async fn set_alias(alias: String) -> Result<()> {
+    let rt = RUNTIME
+        .get()
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    rt.engine.set_alias(alias.clone()).await;
+    emit_log(
+        &rt.ui_tx,
+        "INFO",
+        "core",
+        format!("Alias updated to {alias}"),
+    );
+    let _ = rt.engine.broadcast_beacon().await;
+    Ok(())
+}
+
+/// Triggers an immediate presence beacon (e.g. when returning to foreground on mobile).
+pub async fn trigger_beacon() -> Result<()> {
+    if let Some(rt) = RUNTIME.get() {
+        let _ = rt.engine.broadcast_beacon().await;
+    }
+    Ok(())
 }
 
 pub async fn request_wifi_upgrade(peer_id_hex: String) -> Result<bool> {

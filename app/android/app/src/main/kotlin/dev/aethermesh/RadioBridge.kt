@@ -49,6 +49,7 @@ class RadioBridge(private val ctx: Context) {
     private val gattOpQueue = ConcurrentLinkedQueue<() -> Unit>()
     private val gattBusy = AtomicBoolean(false)
     private val connectedGatts = ConcurrentHashMap<String, BluetoothGatt>()
+    private val connectingGatts: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val earlyLogs = ArrayDeque<Map<String, Any?>>(EARLY_LOG_CAP)
     private var gattServer: BluetoothGattServer? = null
     private var bleAdvertiseCallback: AdvertiseCallback? = null
@@ -413,7 +414,7 @@ class RadioBridge(private val ctx: Context) {
             val cb = object : ScanCallback() {
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
                     val addr = result.device.address
-                    if (!connectedGatts.containsKey(addr)) {
+                    if (!connectedGatts.containsKey(addr) && connectingGatts.add(addr)) {
                         emitLog("INFO", "BLE discovered AetherMesh peer $addr (rssi=${result.rssi})")
                         connectPeerGatt(result.device)
                     }
@@ -437,6 +438,7 @@ class RadioBridge(private val ctx: Context) {
     private fun connectPeerGatt(device: BluetoothDevice) {
         device.connectGatt(ctx, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                connectingGatts.remove(device.address)
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     emitLog("INFO", "BLE GATT connected to ${device.address}; requesting MTU 247")
                     connectedGatts[device.address] = gatt
@@ -739,6 +741,7 @@ class RadioBridge(private val ctx: Context) {
         activeWifiCallback = null
         connectedGatts.values.forEach { runCatching { it.close() } }
         connectedGatts.clear()
+        connectingGatts.clear()
         runCatching { gattServer?.close() }
         gattServer = null
         bleStarted = false

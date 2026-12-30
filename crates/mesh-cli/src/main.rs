@@ -735,6 +735,7 @@ mod tests {
         assert_eq!(got_bcast.0, "q6a-bot");
         assert_eq!(got_bcast.1, "nearby");
 
+        let node_b_id = node_b.status().await.node_id;
         // 2. Direct Noise-XX E2E encrypted reply from foad-phone -> q6a-bot
         node_b
             .send_message(Some("q6a-bot"), "nearby", "Ack, check NVMe SMART")
@@ -743,11 +744,14 @@ mod tests {
         let got_dm = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(CliEvent::Message {
-                    from_alias, text, ..
+                    from_alias,
+                    channel,
+                    text,
+                    ..
                 }) = rx_a.recv().await
                 {
                     if text == "Ack, check NVMe SMART" {
-                        return (from_alias, text);
+                        return (from_alias, channel, text);
                     }
                 }
             }
@@ -755,6 +759,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(got_dm.0, "foad-phone");
+        assert_eq!(
+            got_dm.1, node_b_id,
+            "incoming DM channel must equal sender node_id"
+        );
 
         node_a.shutdown();
         node_b.shutdown();

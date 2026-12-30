@@ -183,6 +183,28 @@ AndroidPermissionOutcome resolveAndroidPermissionOutcome({
   );
 }
 
+/// Normalizes incoming message channels so Noise-XX direct messages ALWAYS route into the
+/// sender's DM conversation thread (`fromIdHex`), even if a peer sends our own NodeId or `'dm'`.
+String resolveIncomingMessageChannel({
+  required String fromIdHex,
+  required String channel,
+  String? myNodeIdHex,
+}) {
+  final ch = channel.trim();
+  final sender = fromIdHex.trim();
+  if (sender.isEmpty) return ch.isEmpty ? 'nearby' : ch;
+  if (ch == 'dm' || ch == sender) return sender;
+  if (myNodeIdHex != null &&
+      myNodeIdHex.isNotEmpty &&
+      ch.toLowerCase() == myNodeIdHex.toLowerCase()) {
+    return sender;
+  }
+  if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(ch)) {
+    return sender;
+  }
+  return ch.isEmpty ? 'nearby' : ch;
+}
+
 class _LogEntry {
   final DateTime at;
   final String level;
@@ -285,6 +307,7 @@ class _MeshShellState extends State<MeshShell>
   final _scrollController = ScrollController();
   final _messages = <_ChatItem>[];
   final _peers = <String, UiPeer>{};
+  final _unreadCounts = <String, int>{};
   final _logs = <_LogEntry>[];
   final _logVersion = ValueNotifier<int>(0);
 
@@ -302,6 +325,8 @@ class _MeshShellState extends State<MeshShell>
 
   String _powerMode = 'Balanced';
   String _myAlias = '';
+  String? _myNodeIdHex;
+  String? _dataDir;
   String? _activePeerId; // null = Nearby Mesh (mesh-wide room)
   String? _statusToast;
   bool _needsRadioPermissions = false;
@@ -340,16 +365,24 @@ class _MeshShellState extends State<MeshShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed &&
-        widget.autoBoot &&
-        Platform.isAndroid &&
-        (_needsRadioPermissions || !_btEnabled || !_locationEnabled)) {
-      _addLog(
-        'INFO',
-        'perms',
-        'App resumed; re-checking Android permissions & radio toggles',
-      );
-      unawaited(_recheckPermissionsAfterResume());
+    if (state == AppLifecycleState.resumed && widget.autoBoot) {
+      unawaited(triggerBeacon().catchError((_) {}));
+      if (Platform.isAndroid) {
+        if (_needsRadioPermissions || !_btEnabled || !_locationEnabled) {
+          _addLog(
+            'INFO',
+            'perms',
+            'App resumed; re-checking Android permissions & radio toggles',
+          );
+          unawaited(_recheckPermissionsAfterResume());
+        } else {
+          unawaited(
+            _radioMethod
+                .invokeMethod<dynamic>('startBle')
+                .catchError((_) => null),
+          );
+        }
+      }
     }
   }
 
@@ -708,6 +741,7 @@ class _MeshShellState extends State<MeshShell>
     }
 
     final dataDir = await _resolveDataDir();
+    _dataDir = dataDir;
     final alias = _loadOrCreateAlias(dataDir);
     if (alias != _myAlias && mounted) {
       setState(() => _myAlias = alias);
@@ -741,28 +775,64 @@ class _MeshShellState extends State<MeshShell>
           setState(() => _peers.remove(idHex));
         case UiEvent_Message(
             :final fromAlias,
+            :final fromIdHex,
             :final channel,
             :final text,
             :final linkTier,
           ):
+          final routedChannel = resolveIncomingMessageChannel(
+            fromIdHex: fromIdHex,
+            channel: channel,
+            myNodeIdHex: _myNodeIdHex,
+          );
+          final isDirect = routedChannel == fromIdHex && fromIdHex.isNotEmpty;
           _addLog(
             'INFO',
             'mesh',
-            'Message from $fromAlias on #$channel (tier=$linkTier)',
+            'Message from $fromAlias (${isDirect ? "DM" : "#$routedChannel"}, tier=$linkTier, ${text.length}B)',
           );
+          final activeChannel = _activePeerId ?? 'nearby';
+          final isDesktop = MediaQuery.sizeOf(context).width >= 760;
+          final viewingThread =
+              activeChannel == routedChannel && (isDesktop || _mobileTab == 0);
           setState(() {
             _messages.add(
               _ChatItem(
                 from: fromAlias,
-                channel: channel,
+                channel: routedChannel,
                 text: text,
                 linkTier: linkTier,
                 at: DateTime.now(),
                 isMe: false,
               ),
             );
+            if (!viewingThread) {
+              _unreadCounts[routedChannel] =
+                  (_unreadCounts[routedChannel] ?? 0) + 1;
+            }
           });
-          _scrollToBottom();
+          if (viewingThread) {
+            _scrollToBottom();
+          } else if (isDirect) {
+            final preview =
+                text.length > 48 ? '${text.substring(0, 48)}...' : text;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('DM from $fromAlias: $preview'),
+                action: SnackBarAction(
+                  label: 'Open',
+                  onPressed: () {
+                    setState(() {
+                      _activePeerId = fromIdHex;
+                      _unreadCounts.remove(fromIdHex);
+                      if (!isDesktop) _mobileTab = 0;
+                    });
+                    _scrollToBottom();
+                  },
+                ),
+              ),
+            );
+          }
         case UiEvent_Status(
             :final peers,
             :final lanLinks,
@@ -848,7 +918,22 @@ class _MeshShellState extends State<MeshShell>
           }
       }
     });
+    unawaited(_refreshOwnNodeId());
   }
+
+  Future<void> _refreshOwnNodeId() async {
+    try {
+      final uri = await getMyInviteUri();
+      final match = RegExp(r'^aether://([0-9a-fA-F]{64})').firstMatch(uri);
+      if (match != null) {
+        _myNodeIdHex = match.group(1)!.toLowerCase();
+      }
+    } catch (_) {}
+  }
+
+  int get _totalUnreadDms => _unreadCounts.entries
+      .where((e) => e.key != 'nearby')
+      .fold(0, (sum, e) => sum + e.value);
 
   int get _activeHeaderTier {
     if (_lanLinks > 0) return 2;
@@ -859,6 +944,13 @@ class _MeshShellState extends State<MeshShell>
   }
 
   String get _headerSubtitle {
+    if (_activePeerId != null) {
+      final peer = _peers[_activePeerId];
+      if (peer != null) {
+        return 'Encrypted DM · ${linkVisualForTier(peer.linkTier).$3}';
+      }
+      return 'Encrypted direct message';
+    }
     if (_lanLinks > 0) return '$_peerCount nearby · Local Wi-Fi';
     if (_wifiP2pLinks > 0) return '$_peerCount nearby · Direct P2P Wi-Fi';
     if (_torLinks > 0 || _i2pLinks > 0) {
@@ -911,10 +1003,63 @@ class _MeshShellState extends State<MeshShell>
         await sendBroadcast(channel: 'nearby', text: text);
       }
     } catch (e) {
+      _addLog('WARN', 'mesh', 'Send failed ($channel): $e');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Queued locally ($e)')),
+        SnackBar(content: Text('Send error ($e)')),
       );
+    }
+  }
+
+  Future<void> _openEditAliasDialog() async {
+    final ctrl = TextEditingController(text: _myAlias);
+    final updated = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AetherPalette.surface,
+        title: const Text('Node Alias'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLength: 32,
+          decoration: InputDecoration(
+            hintText: 'e.g. foad-s9',
+            filled: true,
+            fillColor: AetherPalette.surfaceElevated,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (updated == null || updated.isEmpty || updated == _myAlias) return;
+    setState(() => _myAlias = updated);
+    if (_dataDir != null) {
+      try {
+        File('$_dataDir/alias.txt').writeAsStringSync(updated);
+      } catch (e) {
+        _addLog('WARN', 'ui', 'Could not save alias: $e');
+      }
+    }
+    if (widget.autoBoot) {
+      try {
+        await setAlias(alias: updated);
+      } catch (e) {
+        _addLog('WARN', 'core', 'setAlias failed: $e');
+      }
     }
   }
 
@@ -1550,12 +1695,20 @@ class _MeshShellState extends State<MeshShell>
                           ),
                         ),
                         TextButton.icon(
+                          onPressed: () async {
+                            await _openEditAliasDialog();
+                            setSheetState(() {});
+                          },
+                          icon: const Icon(Icons.edit_rounded, size: 15),
+                          label: const Text('Rename'),
+                        ),
+                        TextButton.icon(
                           onPressed: () {
                             Navigator.pop(ctx);
                             _openDebugLogsSheet();
                           },
                           icon: const Icon(Icons.terminal_rounded, size: 16),
-                          label: const Text('Debug Logs'),
+                          label: const Text('Logs'),
                         ),
                       ],
                     ),
@@ -1828,13 +1981,21 @@ class _MeshShellState extends State<MeshShell>
                 ),
                 NavigationDestination(
                   icon: Badge(
-                    isLabelVisible: _peerCount > 0,
-                    label: Text('$_peerCount'),
+                    isLabelVisible: _totalUnreadDms > 0 || _peerCount > 0,
+                    backgroundColor:
+                        _totalUnreadDms > 0 ? AetherPalette.wifiAmber : null,
+                    label: Text(
+                      _totalUnreadDms > 0 ? '$_totalUnreadDms' : '$_peerCount',
+                    ),
                     child: const Icon(Icons.hub_outlined),
                   ),
                   selectedIcon: Badge(
-                    isLabelVisible: _peerCount > 0,
-                    label: Text('$_peerCount'),
+                    isLabelVisible: _totalUnreadDms > 0 || _peerCount > 0,
+                    backgroundColor:
+                        _totalUnreadDms > 0 ? AetherPalette.wifiAmber : null,
+                    label: Text(
+                      _totalUnreadDms > 0 ? '$_totalUnreadDms' : '$_peerCount',
+                    ),
                     child: const Icon(Icons.hub_rounded),
                   ),
                   label: 'Nearby',
@@ -1855,10 +2016,12 @@ class _MeshShellState extends State<MeshShell>
           accent: linkVisualForTier(_activeHeaderTier).$1,
           selected: _activePeerId == null,
           leadingIcon: Icons.public_rounded,
+          unreadCount: _unreadCounts['nearby'] ?? 0,
           onTap: () {
             HapticFeedback.selectionClick();
             setState(() {
               _activePeerId = null;
+              _unreadCounts.remove('nearby');
               if (!isDesktop) _mobileTab = 0;
             });
           },
@@ -1925,6 +2088,7 @@ class _MeshShellState extends State<MeshShell>
       accent: accent,
       selected: _activePeerId == peer.idHex,
       leadingIcon: icon,
+      unreadCount: _unreadCounts[peer.idHex] ?? 0,
       trailing: peer.linkTier == 0
           ? IconButton(
               tooltip: 'Fast Transfer (Direct Wi-Fi)',
@@ -1944,6 +2108,7 @@ class _MeshShellState extends State<MeshShell>
         HapticFeedback.selectionClick();
         setState(() {
           _activePeerId = peer.idHex;
+          _unreadCounts.remove(peer.idHex);
           if (!isDesktop) _mobileTab = 0;
         });
       },
@@ -2143,6 +2308,7 @@ class _PeerCard extends StatelessWidget {
   final Color accent;
   final bool selected;
   final IconData leadingIcon;
+  final int unreadCount;
   final Widget? trailing;
   final VoidCallback onTap;
 
@@ -2153,6 +2319,7 @@ class _PeerCard extends StatelessWidget {
     required this.selected,
     required this.leadingIcon,
     required this.onTap,
+    this.unreadCount = 0,
     this.trailing,
   });
 
@@ -2205,6 +2372,26 @@ class _PeerCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (unreadCount > 0)
+                Container(
+                  margin: const EdgeInsets.only(right: 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AetherPalette.wifiAmber,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '$unreadCount',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: AetherPalette.bg,
+                    ),
+                  ),
+                ),
               if (trailing != null) trailing!,
             ],
           ),

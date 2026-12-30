@@ -707,17 +707,13 @@ impl CliNode {
                     anyhow!("unknown peer '{target}' (check `aethermesh-cli peers`)")
                 })?;
 
-            // Wait briefly for Noise XX handshake to finish if peer just connected.
+            // Ensure Noise XX handshake is established before encrypting.
             if !self.engine.has_noise_session(&peer_id).await {
                 debug!(peer = %target, "Waiting for Noise XX handshake before direct send");
-                let _ = self.engine.broadcast_beacon().await;
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-                while tokio::time::Instant::now() < deadline {
-                    if self.engine.has_noise_session(&peer_id).await {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                let _ = self
+                    .engine
+                    .ensure_noise_session(peer_id, Duration::from_secs(3))
+                    .await;
             }
 
             let peer_hex = hex_encode(&peer_id);

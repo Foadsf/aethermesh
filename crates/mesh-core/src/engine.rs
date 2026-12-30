@@ -10,11 +10,17 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, Mutex};
 
 const MAX_DTN_BUNDLES: usize = 512;
 const SEEN_CACHE_CAP: usize = 8192;
+/// Retransmit Noise XX step 1 if a handshake stalls without completing.
+const HANDSHAKE_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
+/// Throttle responder-to-initiator rekey nudges so beacons never flood handshakes.
+const REKEY_REQUEST_COOLDOWN: Duration = Duration::from_secs(8);
+/// Expire cached DTN store-and-forward bundles after 5 minutes so `queued` drains cleanly.
+const DTN_BUNDLE_TTL_MS: u64 = 5 * 60_000;
 
 /// Beacons are broadcast every 5 s. A peer reachable over a local transport (BLE, LAN, P2P Wi-Fi)
 /// that has been silent for this long is considered gone and is evicted from the peer table.
@@ -125,9 +131,14 @@ struct EngineState {
     seen: LruCache<MsgId, ()>,
     dtn_store: HashMap<MsgId, MeshEnvelope>,
     peers: HashMap<NodeId, PeerView>,
+    pending_dms: HashMap<NodeId, Vec<(MeshEnvelope, LinkKind)>>,
+    last_rekey_req: HashMap<NodeId, Instant>,
+    last_status: Option<StatusTuple>,
     reassembler: BleReassembler,
     file_reassembler: FileReassembler,
 }
+
+type StatusTuple = (usize, usize, usize, usize, usize, usize);
 
 pub struct MeshEngine {
     state: Mutex<EngineState>,
@@ -171,6 +182,9 @@ impl MeshEngine {
                 seen: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
                 dtn_store: HashMap::new(),
                 peers: HashMap::new(),
+                pending_dms: HashMap::new(),
+                last_rekey_req: HashMap::new(),
+                last_status: Some((0, 0, 0, 0, 0, 0)),
                 reassembler: BleReassembler::new(),
                 file_reassembler: FileReassembler::new(),
             }),
@@ -189,6 +203,13 @@ impl MeshEngine {
 
     pub async fn alias(&self) -> String {
         self.state.lock().await.alias.clone()
+    }
+
+    pub async fn set_alias(&self, alias: String) {
+        let trimmed = alias.trim();
+        if !trimmed.is_empty() {
+            self.state.lock().await.alias = trimmed.to_string();
+        }
     }
 
     pub async fn privacy_profile(&self) -> PrivacyProfile {
@@ -213,6 +234,10 @@ impl MeshEngine {
     async fn prune_stale_peers_at(&self, now: u64) -> Vec<NodeId> {
         let (lost, status) = {
             let mut st = self.state.lock().await;
+            // Evict expired store-and-forward bundles so `queued` drains cleanly over time.
+            st.dtn_store
+                .retain(|_, env| now.saturating_sub(env.timestamp_ms) <= DTN_BUNDLE_TTL_MS);
+
             let lost: Vec<NodeId> = st
                 .peers
                 .values()
@@ -226,19 +251,22 @@ impl MeshEngine {
                 })
                 .map(|p| p.node_id)
                 .collect();
-            if lost.is_empty() {
-                return lost;
-            }
             for id in &lost {
                 st.peers.remove(id);
+                st.crypto.remove_session(id);
+                st.pending_dms.remove(id);
+                st.last_rekey_req.remove(id);
             }
-            (lost, compute_status(&st))
+            let maybe_status = compute_status_if_changed(&mut st);
+            (lost, maybe_status)
         };
         for id in &lost {
             self.transport.forget_peer(*id).await;
             let _ = self.events_tx.send(MeshEvent::PeerLost(*id));
         }
-        let _ = self.events_tx.send(status);
+        if let Some(status) = status {
+            let _ = self.events_tx.send(status);
+        }
         lost
     }
 
@@ -279,6 +307,46 @@ impl MeshEngine {
     /// True if an E2E Noise XX transport session is established with `peer`.
     pub async fn has_noise_session(&self, peer: &NodeId) -> bool {
         self.state.lock().await.crypto.is_established(peer)
+    }
+
+    /// Ensures an E2E Noise XX session is established with `peer`, triggering handshake or
+    /// rekey negotiation if needed and waiting up to `timeout`.
+    pub async fn ensure_noise_session(&self, peer: NodeId, timeout: Duration) -> Result<()> {
+        if self.has_noise_session(&peer).await {
+            return Ok(());
+        }
+        let action = {
+            let mut st = self.state.lock().await;
+            if st.crypto.has_active_session(&peer, Duration::from_secs(2)) {
+                None
+            } else if st.crypto.is_initiator_for(&peer) {
+                st.crypto.start_handshake(peer).ok().map(|b| (1u8, b))
+            } else {
+                st.last_rekey_req.insert(peer, Instant::now());
+                Some((0u8, Vec::new()))
+            }
+        };
+        if let Some((step, data)) = action {
+            let _ = self
+                .send_signed(
+                    Some(peer),
+                    Payload::NoiseHandshake { step, data },
+                    DEFAULT_TTL,
+                )
+                .await;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if self.has_noise_session(&peer).await {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if self.has_noise_session(&peer).await {
+            Ok(())
+        } else {
+            anyhow::bail!("timed out waiting for Noise XX session with peer")
+        }
     }
 
     /// Returns the current aggregate status counts.
@@ -324,13 +392,16 @@ impl MeshEngine {
             if st.seen.put(env.id, ()).is_some() {
                 return Ok(()); // Deduplicated: already seen
             }
-            // Store-and-forward retention for non-beacon payloads (bounded to MAX_DTN_BUNDLES).
-            if !matches!(env.payload, Payload::Beacon { .. })
-                && st.dtn_store.len() < MAX_DTN_BUNDLES
+            let my_id = st.crypto.identity.node_id();
+            // Store-and-forward retention ONLY for user-data payloads (messages/files) that are
+            // broadcasts or destined for another peer. Never cache control packets (Beacon,
+            // BundleRequest, NoiseHandshake, Wi-Fi creds), our own echoed messages, or DMs
+            // already delivered to us.
+            if is_dtn_cacheable(&env.payload) && env.recipient != Some(my_id) && env.sender != my_id
             {
-                st.dtn_store.insert(env.id, env.clone());
+                store_dtn_bundle(&mut st, env.clone());
             }
-            (st.crypto.identity.node_id(), st.privacy_profile)
+            (my_id, st.privacy_profile)
         };
 
         // Dispatch local payloads addressed to us or mesh-wide broadcast.
@@ -373,22 +444,58 @@ impl MeshEngine {
                 overlay,
                 known_overlay_peers,
             } => {
-                let (my_id, privacy_profile, peer_view, missing_ids, status, start_hs) = {
+                let (
+                    my_id,
+                    privacy_profile,
+                    peer_view,
+                    peer_changed,
+                    missing_ids,
+                    status,
+                    hs_action,
+                ) = {
                     let mut st = self.state.lock().await;
                     let my_id = st.crypto.identity.node_id();
+                    let prev = st.peers.get(&env.sender);
                     // Keep the highest-priority local link if already known, otherwise update.
-                    let merged_link = match st.peers.get(&env.sender) {
-                        Some(prev) if prev.link_kind.is_local() && via_link.is_local() => {
-                            prev.link_kind.max(via_link)
+                    let merged_link = match prev {
+                        Some(p) if p.link_kind.is_local() && via_link.is_local() => {
+                            p.link_kind.max(via_link)
                         }
                         _ => via_link,
+                    };
+                    // Preserve known Tor/I2P overlay endpoints if a periodic LAN beacon omits them.
+                    let merged_overlay = match prev {
+                        Some(p) => OverlayEndpoints {
+                            onion_v3: overlay
+                                .onion_v3
+                                .clone()
+                                .or_else(|| p.overlay.onion_v3.clone()),
+                            i2p_dest: overlay
+                                .i2p_dest
+                                .clone()
+                                .or_else(|| p.overlay.i2p_dest.clone()),
+                            iroh_id: overlay
+                                .iroh_id
+                                .clone()
+                                .or_else(|| p.overlay.iroh_id.clone()),
+                        },
+                        None => overlay.clone(),
+                    };
+                    let peer_changed = match prev {
+                        Some(p) => {
+                            p.alias != *alias
+                                || p.caps != *caps
+                                || p.link_kind != merged_link
+                                || p.overlay != merged_overlay
+                        }
+                        None => true,
                     };
                     let view = PeerView {
                         node_id: env.sender,
                         alias: alias.clone(),
                         caps: *caps,
                         link_kind: merged_link,
-                        overlay: overlay.clone(),
+                        overlay: merged_overlay,
                         last_seen_ms: now_ms(),
                     };
                     st.peers.insert(env.sender, view.clone());
@@ -399,43 +506,78 @@ impl MeshEngine {
                         .copied()
                         .collect();
 
-                    let start_hs = if !st.crypto.has_session(&env.sender)
-                        && st.crypto.is_initiator_for(&env.sender)
+                    let hs_action = if !st
+                        .crypto
+                        .has_active_session(&env.sender, HANDSHAKE_RETRY_TIMEOUT)
                     {
-                        st.crypto.start_handshake(env.sender).ok()
+                        if st.crypto.is_initiator_for(&env.sender) {
+                            st.crypto.start_handshake(env.sender).ok().map(|b| (1u8, b))
+                        } else {
+                            let should_nudge = st
+                                .last_rekey_req
+                                .get(&env.sender)
+                                .is_none_or(|t| t.elapsed() >= REKEY_REQUEST_COOLDOWN);
+                            if should_nudge {
+                                st.last_rekey_req.insert(env.sender, Instant::now());
+                                Some((0u8, Vec::new()))
+                            } else {
+                                None
+                            }
+                        }
                     } else {
                         None
                     };
 
-                    let status = compute_status(&st);
-                    (my_id, st.privacy_profile, view, missing, status, start_hs)
+                    let status = compute_status_if_changed(&mut st);
+                    (
+                        my_id,
+                        st.privacy_profile,
+                        view,
+                        peer_changed,
+                        missing,
+                        status,
+                        hs_action,
+                    )
                 };
 
-                let _ = self.events_tx.send(MeshEvent::PeerUpdated(peer_view));
-                let _ = self.events_tx.send(status);
-
-                // Opportunistic LAN QUIC upgrade via advertised LAN addrs + PEX.
-                if !lan_addrs.is_empty() && !via_link.is_anonymous_overlay() {
-                    let _ = self
-                        .transport
-                        .connect_lan_peer(env.sender, lan_addrs.clone())
-                        .await;
+                if peer_changed {
+                    let _ = self.events_tx.send(MeshEvent::PeerUpdated(peer_view));
                 }
-                if !via_link.is_anonymous_overlay() {
+                if let Some(status) = status {
+                    let _ = self.events_tx.send(status);
+                }
+
+                // Opportunistic LAN QUIC upgrade via advertised LAN addrs + PEX (non-blocking so
+                // an unreachable PEX IP never stalls inbound QUIC packet processing).
+                if !lan_addrs.is_empty() && !via_link.is_anonymous_overlay() {
+                    let transport = self.transport.clone();
+                    let sender_id = env.sender;
+                    let addrs = lan_addrs.clone();
+                    tokio::spawn(async move {
+                        let _ = transport.connect_lan_peer(sender_id, addrs).await;
+                    });
+                }
+                if !via_link.is_anonymous_overlay() && !known_lan_peers.is_empty() {
                     // A peer's PEX list can contain our own address (e.g. after we restarted
                     // with a new identity on the same IP:port); never dial ourselves.
                     let own_addrs = local_lan_quic_addrs(self.state.lock().await.quic_port);
-                    for (pex_id, pex_addr) in known_lan_peers {
-                        if *pex_id != my_id && !own_addrs.contains(pex_addr) {
-                            let _ = self
-                                .transport
-                                .connect_lan_peer(*pex_id, vec![*pex_addr])
-                                .await;
-                        }
+                    let to_dial: Vec<(NodeId, SocketAddr)> = known_lan_peers
+                        .iter()
+                        .copied()
+                        .filter(|(pex_id, pex_addr)| {
+                            *pex_id != my_id && !own_addrs.contains(pex_addr)
+                        })
+                        .collect();
+                    for (pex_id, pex_addr) in to_dial {
+                        let transport = self.transport.clone();
+                        tokio::spawn(async move {
+                            let _ = transport.connect_lan_peer(pex_id, vec![pex_addr]).await;
+                        });
                     }
                 }
 
-                // Decentralized Overlay PEX: record and connect to Tor/I2P endpoints when enabled.
+                // Decentralized Overlay PEX: record and connect to Tor/I2P endpoints in the
+                // background so slow Tor circuit builds never block the QUIC/BLE packet loop!
                 if privacy_profile != PrivacyProfile::LocalOnly {
                     let sanitized_sender = overlay.sanitized_for_anonymous_egress();
                     if !sanitized_sender.is_empty() {
@@ -453,21 +595,22 @@ impl MeshEngine {
                                 alias: hex_short(pex_id),
                                 endpoints: sanitized.clone(),
                             });
-                            let _ = self
-                                .transport
-                                .connect_overlay_peer(*pex_id, sanitized)
-                                .await;
+                            let transport = self.transport.clone();
+                            let target_id = *pex_id;
+                            tokio::spawn(async move {
+                                let _ = transport.connect_overlay_peer(target_id, sanitized).await;
+                            });
                         }
                     }
                 }
 
-                if let Some(hs_step1) = start_hs {
+                if let Some((step, hs_data)) = hs_action {
                     let _ = self
                         .send_signed(
                             Some(env.sender),
                             Payload::NoiseHandshake {
-                                step: 1,
-                                data: hs_step1,
+                                step,
+                                data: hs_data,
                             },
                             DEFAULT_TTL,
                         )
@@ -485,20 +628,27 @@ impl MeshEngine {
             }
 
             Payload::BundleRequest { ids } => {
-                let bundles: Vec<Vec<u8>> = {
+                let bundles: Vec<(MsgId, bool, Vec<u8>)> = {
                     let st = self.state.lock().await;
                     ids.iter()
                         .filter_map(|id| st.dtn_store.get(id))
-                        .filter_map(|e| e.encode().ok())
+                        .filter_map(|e| {
+                            let is_for_requester = e.recipient == Some(env.sender);
+                            e.encode().ok().map(|raw| (e.id, is_for_requester, raw))
+                        })
                         .collect()
                 };
-                for raw in bundles {
+                let mut delivered_direct = Vec::new();
+                for (bundle_id, is_for_requester, raw) in bundles {
                     if self
                         .transport
                         .send_quic_envelope(env.sender, raw.clone())
                         .await
                         .is_ok()
                     {
+                        if is_for_requester {
+                            delivered_direct.push(bundle_id);
+                        }
                         continue;
                     }
                     if self
@@ -507,16 +657,92 @@ impl MeshEngine {
                         .await
                         .is_ok()
                     {
+                        if is_for_requester {
+                            delivered_direct.push(bundle_id);
+                        }
                         continue;
                     }
                     let _ = self.transport.broadcast_ble_envelope(raw).await;
                 }
+                if !delivered_direct.is_empty() {
+                    let status = {
+                        let mut st = self.state.lock().await;
+                        for id in delivered_direct {
+                            st.dtn_store.remove(&id);
+                        }
+                        compute_status_if_changed(&mut st)
+                    };
+                    if let Some(status) = status {
+                        let _ = self.events_tx.send(status);
+                    }
+                }
             }
 
             Payload::NoiseHandshake { step, data } => {
-                let reply = {
+                // Step 0 with empty payload is an authenticated rekey nudge from a restarted
+                // responder asking the initiator to start a fresh Noise XX handshake.
+                if *step == 0 && data.is_empty() {
+                    let fresh_step1 = {
+                        let mut st = self.state.lock().await;
+                        // Ignore a rekey nudge if we ALREADY have a fresh handshake in flight
+                        // (simultaneous boot race), otherwise reset old session and start step 1.
+                        if st.crypto.is_initiator_for(&env.sender)
+                            && !st
+                                .crypto
+                                .is_handshaking_fresh(&env.sender, Duration::from_secs(3))
+                        {
+                            st.crypto.remove_session(&env.sender);
+                            st.crypto.start_handshake(env.sender).ok()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(step1) = fresh_step1 {
+                        let _ = self
+                            .send_signed(
+                                Some(env.sender),
+                                Payload::NoiseHandshake {
+                                    step: 1,
+                                    data: step1,
+                                },
+                                DEFAULT_TTL,
+                            )
+                            .await;
+                    }
+                    return Ok(());
+                }
+
+                let (reply, drained_events) = {
                     let mut st = self.state.lock().await;
-                    st.crypto.process_handshake(env.sender, data)?
+                    let reply = st.crypto.process_handshake_step(env.sender, *step, data)?;
+                    let mut drained_events = Vec::new();
+                    if st.crypto.is_established(&env.sender) {
+                        if let Some(queued) = st.pending_dms.remove(&env.sender) {
+                            let alias = st
+                                .peers
+                                .get(&env.sender)
+                                .map(|p| p.alias.clone())
+                                .unwrap_or_else(|| hex_short(&env.sender));
+                            for (dm_env, dm_link) in queued {
+                                if let Payload::EncryptedMessage { ciphertext, .. } =
+                                    &dm_env.payload
+                                {
+                                    if let Ok(plain) =
+                                        st.crypto.decrypt_from(&dm_env.sender, ciphertext)
+                                    {
+                                        drained_events.push(MeshEvent::MessageReceived {
+                                            from: dm_env.sender,
+                                            alias: alias.clone(),
+                                            channel: hex_encode(&dm_env.sender),
+                                            text: String::from_utf8_lossy(&plain).to_string(),
+                                            link_kind: dm_link,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (reply, drained_events)
                 };
                 if let Some(reply_bytes) = reply {
                     self.send_signed(
@@ -529,38 +755,105 @@ impl MeshEngine {
                     )
                     .await?;
                 }
+                for ev in drained_events {
+                    let _ = self.events_tx.send(ev);
+                }
             }
 
             Payload::EncryptedMessage {
                 channel,
                 ciphertext,
             } => {
-                let (text, alias) = {
+                enum DmOutcome {
+                    Ready(String, String, String),
+                    BufferedDuringHandshake,
+                    Failed(anyhow::Error, Option<(u8, Vec<u8>)>),
+                }
+                let outcome = {
                     let mut st = self.state.lock().await;
                     // Our own broadcast can come back through store-and-forward after a restart
                     // (the in-memory dedup cache starts empty); it is not an incoming message.
                     if env.sender == st.crypto.identity.node_id() {
                         return Ok(());
                     }
-                    let plain = if env.recipient.is_some() {
-                        st.crypto.decrypt_from(&env.sender, ciphertext)?
+                    // If a direct message arrives over a parallel QUIC stream a fraction of a
+                    // millisecond before Noise XX step 3 finishes, hold it until the handshake
+                    // completes instead of failing or resetting the in-flight handshake.
+                    if env.recipient.is_some()
+                        && st
+                            .crypto
+                            .is_handshaking_fresh(&env.sender, Duration::from_secs(5))
+                    {
+                        let slot = st.pending_dms.entry(env.sender).or_default();
+                        if slot.len() < 16 {
+                            slot.push((env.clone(), via_link));
+                        }
+                        DmOutcome::BufferedDuringHandshake
                     } else {
-                        ciphertext.clone() // Public mesh room (signed by sender Ed25519 key)
-                    };
-                    let alias = st
-                        .peers
-                        .get(&env.sender)
-                        .map(|p| p.alias.clone())
-                        .unwrap_or_else(|| hex_short(&env.sender));
-                    (String::from_utf8_lossy(&plain).to_string(), alias)
+                        let plain_res = if env.recipient.is_some() {
+                            st.crypto.decrypt_from(&env.sender, ciphertext)
+                        } else {
+                            Ok(ciphertext.clone()) // Public mesh room (signed by sender Ed25519 key)
+                        };
+                        match plain_res {
+                            Ok(plain) => {
+                                let alias = st
+                                    .peers
+                                    .get(&env.sender)
+                                    .map(|p| p.alias.clone())
+                                    .unwrap_or_else(|| hex_short(&env.sender));
+                                // For direct messages, normalize channel to the sender's NodeId so
+                                // UIs and bridges always route replies into the peer's DM thread.
+                                let effective_channel = if env.recipient.is_some() {
+                                    hex_encode(&env.sender)
+                                } else {
+                                    channel.clone()
+                                };
+                                DmOutcome::Ready(
+                                    String::from_utf8_lossy(&plain).to_string(),
+                                    alias,
+                                    effective_channel,
+                                )
+                            }
+                            Err(err) => {
+                                // Session desync (e.g. peer restarted): drop stale session and
+                                // trigger immediate Noise XX re-negotiation.
+                                st.crypto.remove_session(&env.sender);
+                                let recovery = if st.crypto.is_initiator_for(&env.sender) {
+                                    st.crypto.start_handshake(env.sender).ok().map(|b| (1u8, b))
+                                } else {
+                                    st.last_rekey_req.insert(env.sender, Instant::now());
+                                    Some((0u8, Vec::new()))
+                                };
+                                DmOutcome::Failed(err, recovery)
+                            }
+                        }
+                    }
                 };
-                let _ = self.events_tx.send(MeshEvent::MessageReceived {
-                    from: env.sender,
-                    alias,
-                    channel: channel.clone(),
-                    text,
-                    link_kind: via_link,
-                });
+                match outcome {
+                    DmOutcome::Ready(text, alias, effective_channel) => {
+                        let _ = self.events_tx.send(MeshEvent::MessageReceived {
+                            from: env.sender,
+                            alias,
+                            channel: effective_channel,
+                            text,
+                            link_kind: via_link,
+                        });
+                    }
+                    DmOutcome::BufferedDuringHandshake => {}
+                    DmOutcome::Failed(err, recovery) => {
+                        if let Some((step, data)) = recovery {
+                            let _ = self
+                                .send_signed(
+                                    Some(env.sender),
+                                    Payload::NoiseHandshake { step, data },
+                                    DEFAULT_TTL,
+                                )
+                                .await;
+                        }
+                        return Err(err);
+                    }
+                }
             }
 
             Payload::FileChunk {
@@ -811,10 +1104,18 @@ impl MeshEngine {
         };
         st.crypto.identity.sign_envelope(&mut env)?;
         st.seen.put(env.id, ());
-        if store_in_dtn && st.dtn_store.len() < MAX_DTN_BUNDLES {
-            st.dtn_store.insert(env.id, env.clone());
+        let status_ev = if store_in_dtn {
+            store_dtn_bundle(&mut st, env.clone());
+            compute_status_if_changed(&mut st)
+        } else {
+            None
+        };
+        let encoded = env.encode()?;
+        drop(st);
+        if let Some(ev) = status_ev {
+            let _ = self.events_tx.send(ev);
         }
-        env.encode()
+        Ok(encoded)
     }
 
     async fn send_signed(
@@ -823,14 +1124,13 @@ impl MeshEngine {
         payload: Payload,
         ttl: u8,
     ) -> Result<()> {
-        let store_in_dtn = !matches!(payload, Payload::Beacon { .. });
+        let cacheable = is_dtn_cacheable(&payload);
         let is_beacon = matches!(payload, Payload::Beacon { .. });
         let privacy_profile = self.state.lock().await.privacy_profile;
-        let raw = self
-            .encode_signed(recipient, payload, ttl, store_in_dtn)
-            .await?;
 
         if let Some(peer) = recipient {
+            // Do not pre-queue direct messages in DTN if immediate QUIC or overlay delivery works.
+            let raw = self.encode_signed(Some(peer), payload, ttl, false).await?;
             if self
                 .transport
                 .send_quic_envelope(peer, raw.clone())
@@ -849,8 +1149,22 @@ impl MeshEngine {
             {
                 return Ok(());
             }
+            if cacheable {
+                if let Ok(env) = MeshEnvelope::decode(&raw) {
+                    let status = {
+                        let mut st = self.state.lock().await;
+                        store_dtn_bundle(&mut st, env);
+                        compute_status_if_changed(&mut st)
+                    };
+                    if let Some(ev) = status {
+                        let _ = self.events_tx.send(ev);
+                    }
+                }
+            }
             return self.transport.broadcast_ble_envelope(raw).await;
         }
+
+        let raw = self.encode_signed(None, payload, ttl, cacheable).await?;
 
         // Mesh-wide broadcast across all active transports.
         self.transport
@@ -864,7 +1178,28 @@ impl MeshEngine {
     }
 }
 
-fn compute_status(st: &EngineState) -> MeshEvent {
+fn is_dtn_cacheable(payload: &Payload) -> bool {
+    matches!(
+        payload,
+        Payload::EncryptedMessage { .. } | Payload::FileChunk { .. }
+    )
+}
+
+fn store_dtn_bundle(st: &mut EngineState, env: MeshEnvelope) {
+    if st.dtn_store.len() >= MAX_DTN_BUNDLES {
+        if let Some(oldest_id) = st
+            .dtn_store
+            .iter()
+            .min_by_key(|(_, e)| e.timestamp_ms)
+            .map(|(k, _)| *k)
+        {
+            st.dtn_store.remove(&oldest_id);
+        }
+    }
+    st.dtn_store.insert(env.id, env);
+}
+
+fn status_tuple(st: &EngineState) -> StatusTuple {
     let mut lan = 0;
     let mut p2p = 0;
     let mut tor = 0;
@@ -878,14 +1213,36 @@ fn compute_status(st: &EngineState) -> MeshEvent {
             LinkKind::Ble | LinkKind::WanDirect => {}
         }
     }
+    (st.peers.len(), lan, p2p, tor, i2p, st.dtn_store.len())
+}
+
+fn compute_status(st: &EngineState) -> MeshEvent {
+    let (nearby_peers, lan_links, wifi_p2p_links, tor_links, i2p_links, queued_bundles) =
+        status_tuple(st);
     MeshEvent::StatusChanged {
-        nearby_peers: st.peers.len(),
-        lan_links: lan,
-        wifi_p2p_links: p2p,
-        tor_links: tor,
-        i2p_links: i2p,
-        queued_bundles: st.dtn_store.len(),
+        nearby_peers,
+        lan_links,
+        wifi_p2p_links,
+        tor_links,
+        i2p_links,
+        queued_bundles,
     }
+}
+
+fn compute_status_if_changed(st: &mut EngineState) -> Option<MeshEvent> {
+    let cur = status_tuple(st);
+    if st.last_status == Some(cur) {
+        return None;
+    }
+    st.last_status = Some(cur);
+    Some(MeshEvent::StatusChanged {
+        nearby_peers: cur.0,
+        lan_links: cur.1,
+        wifi_p2p_links: cur.2,
+        tor_links: cur.3,
+        i2p_links: cur.4,
+        queued_bundles: cur.5,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -1304,6 +1661,219 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "own message must not be re-displayed"
+        );
+    }
+
+    /// Exchanges all pending BLE packets between `a` and `b` until quiescent.
+    async fn pump_ble_pair(a: &MeshEngine, ta: &SimTransport, b: &MeshEngine, tb: &SimTransport) {
+        for _ in 0..8 {
+            let from_a = ta.drain_ble();
+            let from_b = tb.drain_ble();
+            if from_a.is_empty() && from_b.is_empty() {
+                break;
+            }
+            for pkt in from_a {
+                let _ = b.ingest_envelope(&pkt, LinkKind::LanWifi).await;
+            }
+            for pkt in from_b {
+                let _ = a.ingest_envelope(&pkt, LinkKind::LanWifi).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_message_normalizes_channel_to_sender_id_and_survives_peer_restarts() {
+        let id_a = Arc::new(NodeIdentity::generate().unwrap());
+        let id_b = Arc::new(NodeIdentity::generate().unwrap());
+        let ta = SimTransport::new(OverlayEndpoints::default());
+        let tb = SimTransport::new(OverlayEndpoints::default());
+
+        let a = MeshEngine::new("alice".into(), default_caps(), id_a.clone(), ta.clone());
+        let b = MeshEngine::new("bob".into(), default_caps(), id_b.clone(), tb.clone());
+        let mut rx_b = b.subscribe();
+
+        // Exchange beacons -> deterministic initiator runs Noise XX handshake.
+        a.broadcast_beacon().await.unwrap();
+        b.broadcast_beacon().await.unwrap();
+        pump_ble_pair(&a, &ta, &b, &tb).await;
+        assert!(a.has_noise_session(&id_b.node_id()).await);
+        assert!(b.has_noise_session(&id_a.node_id()).await);
+
+        // Alice sends DM with recipient's NodeId in wire channel; Bob MUST receive channel == Alice's NodeId!
+        a.send_text(
+            Some(id_b.node_id()),
+            hex_encode(&id_b.node_id()),
+            "secret ping".into(),
+        )
+        .await
+        .unwrap();
+        pump_ble_pair(&a, &ta, &b, &tb).await;
+
+        let mut got_dm = None;
+        while let Ok(ev) = rx_b.try_recv() {
+            if let MeshEvent::MessageReceived {
+                from,
+                channel,
+                text,
+                ..
+            } = ev
+            {
+                got_dm = Some((from, channel, text));
+            }
+        }
+        let (from, ch, text) = got_dm.expect("Bob should receive decrypted DM");
+        assert_eq!(from, id_a.node_id());
+        assert_eq!(
+            ch,
+            hex_encode(&id_a.node_id()),
+            "incoming DM channel must be normalized to sender NodeId"
+        );
+        assert_eq!(text, "secret ping");
+
+        // Now restart BOTH sides independently (responder restart AND initiator restart) and verify recovery!
+        let b_restarted = MeshEngine::new("bob".into(), default_caps(), id_b.clone(), tb.clone());
+        let mut rx_b2 = b_restarted.subscribe();
+        b_restarted.broadcast_beacon().await.unwrap();
+        a.broadcast_beacon().await.unwrap();
+        pump_ble_pair(&a, &ta, &b_restarted, &tb).await;
+
+        assert!(a.has_noise_session(&id_b.node_id()).await);
+        assert!(b_restarted.has_noise_session(&id_a.node_id()).await);
+
+        a.send_text(
+            Some(id_b.node_id()),
+            hex_encode(&id_b.node_id()),
+            "after-restart-ok".into(),
+        )
+        .await
+        .unwrap();
+        pump_ble_pair(&a, &ta, &b_restarted, &tb).await;
+
+        let mut got_after_restart = false;
+        while let Ok(ev) = rx_b2.try_recv() {
+            if let MeshEvent::MessageReceived { text, .. } = ev {
+                if text == "after-restart-ok" {
+                    got_after_restart = true;
+                }
+            }
+        }
+        assert!(
+            got_after_restart,
+            "DM must succeed seamlessly after peer restarts"
+        );
+    }
+
+    #[tokio::test]
+    async fn lan_beacon_preserves_onion_address_and_deduplicates_unchanged_peer_events() {
+        let ta = SimTransport::new(OverlayEndpoints::default());
+        let tb_with_onion = SimTransport::new(OverlayEndpoints {
+            onion_v3: Some("keepme1234567890.onion".into()),
+            i2p_dest: None,
+            iroh_id: None,
+        });
+        let id_b = Arc::new(NodeIdentity::generate().unwrap());
+        let a = MeshEngine::new(
+            "alice".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            ta.clone(),
+        );
+        let b_tor = MeshEngine::new(
+            "bob".into(),
+            default_caps(),
+            id_b.clone(),
+            tb_with_onion.clone(),
+        );
+        let mut rx_a = a.subscribe();
+
+        // 1. First beacon advertises .onion address.
+        b_tor.broadcast_beacon().await.unwrap();
+        let pkt1 = tb_with_onion.drain_ble().remove(0);
+        a.ingest_envelope(&pkt1, LinkKind::LanWifi).await.unwrap();
+        assert!(matches!(
+            rx_a.recv().await.unwrap(),
+            MeshEvent::PeerUpdated(_)
+        ));
+        assert!(matches!(
+            rx_a.recv().await.unwrap(),
+            MeshEvent::StatusChanged { .. }
+        ));
+        assert!(matches!(
+            rx_a.recv().await.unwrap(),
+            MeshEvent::OverlayPeerDiscovered { .. }
+        ));
+
+        // 2. Subsequent LAN beacon omits overlay (.onion = None). Must NOT wipe stored .onion or spam events!
+        let tb_no_onion = SimTransport::new(OverlayEndpoints::default());
+        let b_lan = MeshEngine::new(
+            "bob".into(),
+            default_caps(),
+            id_b.clone(),
+            tb_no_onion.clone(),
+        );
+        b_lan.broadcast_beacon().await.unwrap();
+        let pkt2 = tb_no_onion.drain_ble().remove(0);
+        a.ingest_envelope(&pkt2, LinkKind::LanWifi).await.unwrap();
+
+        let peers = a.peers().await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers[0].overlay.onion_v3.as_deref(),
+            Some("keepme1234567890.onion"),
+            "periodic LAN beacon with None overlay must not wipe known onion address"
+        );
+        assert!(
+            rx_a.try_recv().is_err(),
+            "unchanged periodic beacon must not emit duplicate PeerUpdated/StatusChanged spam"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_packets_and_delivered_dms_do_not_grow_dtn_queue() {
+        let ta = SimTransport::new(OverlayEndpoints::default());
+        let tb = SimTransport::new(OverlayEndpoints::default());
+        let a = MeshEngine::new(
+            "alice".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            ta.clone(),
+        );
+        let b = MeshEngine::new(
+            "bob".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            tb.clone(),
+        );
+
+        a.broadcast_beacon().await.unwrap();
+        b.broadcast_beacon().await.unwrap();
+        pump_ble_pair(&a, &ta, &b, &tb).await;
+
+        // Noise handshake packets must NOT accumulate in DTN store.
+        assert_eq!(
+            a.status().await.5,
+            0,
+            "Noise handshakes must not be queued in DTN"
+        );
+        assert_eq!(
+            b.status().await.5,
+            0,
+            "Noise handshakes must not be queued in DTN"
+        );
+
+        // Incoming DM addressed to Bob must NOT be queued in Bob's DTN store once delivered.
+        a.send_text(
+            Some(b.node_id().await),
+            hex_encode(&b.node_id().await),
+            "hi".into(),
+        )
+        .await
+        .unwrap();
+        pump_ble_pair(&a, &ta, &b, &tb).await;
+        assert_eq!(
+            b.status().await.5,
+            0,
+            "Delivered DM must not stay queued on recipient"
         );
     }
 }
