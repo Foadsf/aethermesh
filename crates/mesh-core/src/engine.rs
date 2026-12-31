@@ -24,9 +24,9 @@ const DTN_BUNDLE_TTL_MS: u64 = 5 * 60_000;
 
 /// Beacons are broadcast every 5 s. A peer reachable over a local transport (BLE, LAN, P2P Wi-Fi)
 /// that has been silent for this long is considered gone and is evicted from the peer table.
-const LOCAL_PEER_TTL_MS: u64 = 30_000;
+const LOCAL_PEER_TTL_MS: u64 = 90_000;
 /// Tor/I2P links have much higher and burstier latency, so their peers get a longer grace period.
-const OVERLAY_PEER_TTL_MS: u64 = 120_000;
+const OVERLAY_PEER_TTL_MS: u64 = 180_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerMode {
@@ -253,7 +253,10 @@ impl MeshEngine {
                 .collect();
             for id in &lost {
                 st.peers.remove(id);
-                st.crypto.remove_session(id);
+                // Keep any established Noise session intact across transient quiet spells
+                // (e.g., mobile screen dim / Android Doze throttling): if the peer wakes and sends
+                // a DM without restarting, it decrypts immediately; if it restarted, fresh step 1
+                // or decrypt_from failure automatically resets and rekeys.
                 st.pending_dms.remove(id);
                 st.last_rekey_req.remove(id);
             }
