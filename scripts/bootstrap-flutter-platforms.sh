@@ -59,6 +59,12 @@ if [[ -f "$APP_DIR/android/app/src/main/kotlin/dev/aethermesh/aethermesh/MainAct
   rm -f "$APP_DIR/android/app/src/main/kotlin/dev/aethermesh/aethermesh/MainActivity.kt"
 fi
 
+# Flutter's template asks for an 8 GB Gradle heap, which pushes a 16 GB laptop into swap.
+if [[ -f "$APP_DIR/android/gradle.properties" ]]; then
+  sed -i.bak -e 's/-Xmx8G/-Xmx3G/' -e 's/MaxMetaspaceSize=4G/MaxMetaspaceSize=1G/' "$APP_DIR/android/gradle.properties"
+  rm -f "$APP_DIR/android/gradle.properties.bak"
+fi
+
 # Align Android applicationId & namespace to dev.aethermesh and inject FLOSS ZXing QR dependency
 for gradle_file in "$APP_DIR/android/app/build.gradle.kts" "$APP_DIR/android/app/build.gradle"; do
   if [[ -f "$gradle_file" ]]; then
