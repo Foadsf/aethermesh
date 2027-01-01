@@ -1125,43 +1125,85 @@ async fn update_privacy_from_overlays(rt: &Arc<MeshRuntime>) {
     rt.engine.set_privacy_profile(profile).await;
 }
 
-/// Manual LAN IP dial for strict VLANs or double-NAT extenders that block multicast/broadcast.
-pub async fn connect_manual_peer(addr: String) -> Result<()> {
-    let trimmed = addr.trim();
-    let sock: SocketAddr = if trimmed.contains(':') {
-        trimmed.parse()?
+fn is_overlay_target(trimmed: &str) -> bool {
+    trimmed.starts_with("aether://")
+        || trimmed.ends_with(".onion")
+        || trimmed.ends_with(".b32.i2p")
+        || trimmed.ends_with(".i2p")
+        || trimmed.len() >= 512
+}
+
+async fn connect_direct_lan_socket(rt: &Arc<MeshRuntime>, trimmed: &str) -> Result<()> {
+    let sock: SocketAddr = if let Ok(addr) = trimmed.parse() {
+        addr
+    } else if trimmed.contains(':') && !trimmed.starts_with('[') {
+        // Bare IPv6 address without port, or IPv4:port that failed above
+        format!("[{trimmed}]:{QUIC_PORT}").parse()?
     } else {
         format!("{trimmed}:{QUIC_PORT}").parse()?
     };
-    if let Some(rt) = current_runtime().await {
-        emit_log(&rt.ui_tx, "INFO", "lan", format!("Manual dial to {sock}"));
-        let temp_id = *blake3::hash(sock.to_string().as_bytes()).as_bytes();
-        match rt
-            .quic
-            .ensure_connected(temp_id, &[sock], LinkKind::LanWifi)
-            .await
-        {
-            Ok(()) => {
-                emit_log(
-                    &rt.ui_tx,
-                    "INFO",
-                    "quic",
-                    format!("Manual QUIC link established to {sock}"),
-                );
-                rt.engine.broadcast_beacon().await?;
-            }
-            Err(err) => {
-                emit_log(
-                    &rt.ui_tx,
-                    "ERROR",
-                    "quic",
-                    format!("Manual QUIC dial to {sock} failed: {err}"),
-                );
-                return Err(err);
-            }
+    emit_log(&rt.ui_tx, "INFO", "lan", format!("Manual dial to {sock}"));
+    let temp_id = *blake3::hash(sock.to_string().as_bytes()).as_bytes();
+    match rt
+        .quic
+        .ensure_connected(temp_id, &[sock], LinkKind::LanWifi)
+        .await
+    {
+        Ok(()) => {
+            emit_log(
+                &rt.ui_tx,
+                "INFO",
+                "quic",
+                format!("Manual QUIC link established to {sock}"),
+            );
+            rt.engine.broadcast_beacon().await?;
+            Ok(())
+        }
+        Err(err) => {
+            emit_log(
+                &rt.ui_tx,
+                "ERROR",
+                "quic",
+                format!("Manual QUIC dial to {sock} failed: {err}"),
+            );
+            Err(err)
         }
     }
+}
+
+async fn connect_overlay_invite(rt: &Arc<MeshRuntime>, trimmed: &str) -> Result<()> {
+    let invite = MeshInvite::from_uri(trimmed)?;
+    {
+        let mut book = rt.peer_book.lock().await;
+        book.upsert(
+            invite.node_id,
+            invite.alias.clone(),
+            invite.endpoints.clone(),
+            now_ms(),
+        );
+        let _ = book.save();
+    }
+    rt.transport
+        .connect_overlay_peer(invite.node_id, invite.endpoints)
+        .await?;
+    let _ = rt.engine.broadcast_beacon().await;
     Ok(())
+}
+
+/// Manual peer dial accepting `ip[:port]`, `aether://...`, `*.onion`, or `*.b32.i2p`.
+pub async fn connect_manual_peer(addr: String) -> Result<()> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        bail!("empty peer address or invite URI");
+    }
+    let Some(rt) = current_runtime().await else {
+        return Ok(());
+    };
+    if is_overlay_target(trimmed) {
+        connect_overlay_invite(&rt, trimmed).await
+    } else {
+        connect_direct_lan_socket(&rt, trimmed).await
+    }
 }
 
 /// Returns this node's shareable `aether://...` URI (Ed25519 ID + `.onion` + I2P dest).
@@ -1180,29 +1222,21 @@ pub async fn get_my_invite_uri() -> Result<String> {
     .to_uri())
 }
 
-/// Accepts a scanned QR code or pasted `aether://...` invite, raw `.onion`, or `.b32.i2p` string.
+/// Unified peer connector accepting scanned QR / pasted `aether://...`, `*.onion`, `*.b32.i2p`,
+/// or direct LAN `ip[:port]` addresses.
 pub async fn add_internet_peer(uri_or_address: String) -> Result<()> {
+    let trimmed = uri_or_address.trim();
+    if trimmed.is_empty() {
+        bail!("empty peer address or invite URI");
+    }
     let rt = current_runtime()
         .await
         .ok_or_else(|| anyhow!("mesh runtime not started"))?;
-    let invite = MeshInvite::from_uri(&uri_or_address)?;
-
-    {
-        let mut book = rt.peer_book.lock().await;
-        book.upsert(
-            invite.node_id,
-            invite.alias.clone(),
-            invite.endpoints.clone(),
-            now_ms(),
-        );
-        let _ = book.save();
+    if is_overlay_target(trimmed) {
+        connect_overlay_invite(&rt, trimmed).await
+    } else {
+        connect_direct_lan_socket(&rt, trimmed).await
     }
-
-    rt.transport
-        .connect_overlay_peer(invite.node_id, invite.endpoints)
-        .await?;
-    let _ = rt.engine.broadcast_beacon().await;
-    Ok(())
 }
 
 /// Callback invoked by Android/iOS native radio bridge once an autonomous Wi-Fi Direct GO is ready.

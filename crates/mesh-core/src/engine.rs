@@ -279,20 +279,25 @@ impl MeshEngine {
         Ok(())
     }
 
+    /// Reloads own avatar from the attached `MeshDb` into memory without performing network I/O.
+    pub async fn reload_own_avatar_state(&self) -> Option<String> {
+        let mut st = self.state.lock().await;
+        let loaded = st
+            .avatar_db
+            .as_ref()
+            .and_then(|db| db.get_own_avatar().ok().flatten());
+        let hash = loaded.as_ref().map(|a| a.avatar_hash.clone());
+        st.own_avatar = loaded;
+        hash
+    }
+
     /// Reloads own avatar from the attached `MeshDb` (used when CLI updates disk while daemon runs)
-    /// and announces the updated hash to connected peers.
+    /// and announces the updated hash to connected peers with a bounded timeout so stalled peers
+    /// never block callers.
     pub async fn reload_own_avatar(&self) -> Result<Option<String>> {
-        let hash = {
-            let mut st = self.state.lock().await;
-            let loaded = st
-                .avatar_db
-                .as_ref()
-                .and_then(|db| db.get_own_avatar().ok().flatten());
-            let hash = loaded.as_ref().map(|a| a.avatar_hash.clone());
-            st.own_avatar = loaded;
-            hash
-        };
-        let _ = self.broadcast_profile_meta().await;
+        let hash = self.reload_own_avatar_state().await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(500), self.broadcast_profile_meta()).await;
         Ok(hash)
     }
 
@@ -2167,5 +2172,95 @@ mod tests {
             0,
             "Delivered DM must not stay queued on recipient"
         );
+    }
+
+    struct StalledBroadcastTransport;
+
+    #[async_trait]
+    impl TransportBackend for StalledBroadcastTransport {
+        async fn broadcast_ble_envelope(&self, _raw: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+        async fn send_quic_envelope(&self, _peer: NodeId, _raw: Vec<u8>) -> Result<()> {
+            anyhow::bail!("no link")
+        }
+        async fn broadcast_quic_envelope(&self, _raw: Vec<u8>, _exclude: Option<NodeId>) {
+            // Simulate a stalled QUIC broadcast that takes far longer than the reload budget.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        async fn connect_lan_peer(&self, _peer: NodeId, _addrs: Vec<SocketAddr>) -> Result<()> {
+            Ok(())
+        }
+        async fn connected_lan_peers(&self) -> Vec<(NodeId, SocketAddr)> {
+            Vec::new()
+        }
+        async fn send_overlay_envelope(&self, _peer: NodeId, _raw: Vec<u8>) -> Result<()> {
+            anyhow::bail!("no overlay")
+        }
+        async fn broadcast_overlay_envelope(&self, _raw: Vec<u8>, _exclude: Option<NodeId>) {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        async fn connect_overlay_peer(
+            &self,
+            _peer: NodeId,
+            _endpoints: OverlayEndpoints,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn local_overlay_endpoints(&self) -> OverlayEndpoints {
+            OverlayEndpoints::default()
+        }
+        async fn known_overlay_peers(&self, _limit: usize) -> Vec<(NodeId, OverlayEndpoints)> {
+            Vec::new()
+        }
+        async fn start_wifi_host(&self, _mode: WifiLinkMode) -> Result<(String, String, String)> {
+            anyhow::bail!("unused")
+        }
+        async fn join_wifi_peer(
+            &self,
+            _mode: WifiLinkMode,
+            _ssid: &str,
+            _passphrase: &str,
+            _host_ip: &str,
+            _port: u16,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn set_power_mode(&self, _mode: PowerMode) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_own_avatar_does_not_hang_when_transport_broadcast_stalls() {
+        let dir = std::env::temp_dir().join(format!(
+            "aethermesh-reload-avatar-test-{}",
+            rand::random::<u64>()
+        ));
+        let db = MeshDb::open(&dir).unwrap();
+        let avatar = AvatarData {
+            avatar_hash: "a".repeat(64),
+            mime_type: "image/png".into(),
+            data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            updated_at_ms: 1,
+        };
+        db.set_own_avatar(&avatar).unwrap();
+
+        let engine = MeshEngine::new(
+            "stalled-node".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            Arc::new(StalledBroadcastTransport),
+        );
+        engine.attach_db(db).await;
+
+        let started = Instant::now();
+        let reloaded = engine.reload_own_avatar().await.unwrap();
+        assert_eq!(reloaded.as_deref(), Some(avatar.avatar_hash.as_str()));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reload_own_avatar must remain bounded even if transport broadcast stalls"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

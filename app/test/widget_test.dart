@@ -247,4 +247,43 @@ void main() {
       expect(find.text('New Profile'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'Add Remote Peer with Scan QR is accessible from AppBar and Nearby empty state',
+    (tester) async {
+      await tester.pumpWidget(const AetherMeshApp(autoBoot: false));
+      await tester.pump();
+
+      // Open unified Add Remote Peer dialog directly from AppBar
+      await tester.tap(find.byTooltip('Add remote peer'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Add Remote Peer'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('Scan QR'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Paste'), findsOneWidget);
+      expect(find.text('Connect'), findsOneWidget);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Verify Nearby peer list exposes Add Remote Peer, Scan QR, and My QR Card directly
+      expect(find.text('Add Peer'), findsOneWidget);
+      expect(find.text('Add Remote Peer'), findsOneWidget);
+      expect(find.text('My QR Card'), findsOneWidget);
+    },
+  );
 }

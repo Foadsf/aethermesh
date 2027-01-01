@@ -157,7 +157,11 @@ enum Command {
     },
 
     /// Print this node's shareable aether:// invite URI
-    Invite,
+    Invite {
+        /// Render a scannable Unicode QR code in the terminal alongside the URI
+        #[arg(long)]
+        qr: bool,
+    },
 
     /// Connect the running daemon to a LAN IP[:port] or overlay peer URI
     Connect {
@@ -249,6 +253,10 @@ enum ProfileCommand {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
+
+        /// Render a scannable Unicode QR code of this profile's invite URI
+        #[arg(long)]
+        qr: bool,
     },
 
     /// Set or replace the avatar image for --profile (or legacy default profile)
@@ -557,9 +565,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::Invite => {
+        Command::Invite { qr } => {
             let data = send_ipc_request(&socket_path, &IpcRequest::Invite).await?;
-            println!("{}", data["uri"].as_str().unwrap_or_default());
+            let uri = data["uri"].as_str().unwrap_or_default();
+            if qr {
+                println!("{}", render_terminal_qr(uri)?);
+            }
+            println!("{uri}");
             Ok(())
         }
 
@@ -604,13 +616,38 @@ async fn main() -> Result<()> {
                 }
                 Ok(())
             }
-            ProfileCommand::Show { name, json } => {
+            ProfileCommand::Show { name, json, qr } => {
                 let target = name.as_deref().or(profile_name.as_deref());
                 let summary = show_profile(&base_data_dir, target)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&summary)?);
                 } else {
                     print_profile_detail(&summary);
+                    if qr {
+                        let target_dir = resolve_profile_dir(&base_data_dir, target)?;
+                        let target_sock = target_dir.join("aethermeshd.sock");
+                        let invite_uri = if target_sock.exists() {
+                            send_ipc_request(&target_sock, &IpcRequest::Invite)
+                                .await
+                                .ok()
+                                .and_then(|v| v["uri"].as_str().map(str::to_string))
+                        } else {
+                            None
+                        }
+                        .or_else(|| {
+                            summary.node_id.as_deref().map(|id| {
+                                let alias = summary.alias.as_deref().unwrap_or(&summary.name);
+                                format!("aether://{id}?alias={alias}")
+                            })
+                        });
+                        if let Some(uri) = invite_uri {
+                            println!();
+                            println!("{}", render_terminal_qr(&uri)?);
+                            println!("invite:    {uri}");
+                        } else {
+                            bail!("profile has no initialized node_id yet; start its daemon first");
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -850,6 +887,21 @@ fn print_profile_detail(p: &ProfileSummary) {
             .map(|h| format!("{} ({})", h, p.avatar_mime.as_deref().unwrap_or("image")))
             .unwrap_or_else(|| "-".into())
     );
+}
+
+fn render_terminal_qr(data: &str) -> Result<String> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        bail!("cannot render QR code for empty URI");
+    }
+    let code = qrcode::QrCode::new(trimmed.as_bytes())?;
+    let rendered = code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .dark_color(qrcode::render::unicode::Dense1x2::Light)
+        .light_color(qrcode::render::unicode::Dense1x2::Dark)
+        .quiet_zone(true)
+        .build();
+    Ok(rendered)
 }
 
 fn read_message_text(parts: &[String], force_stdin: bool) -> Result<String> {
@@ -1275,5 +1327,14 @@ mod tests {
         node_a.shutdown();
         node_b.shutdown();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_terminal_qr_produces_unicode_halfblock_matrix() {
+        let uri = "aether://0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?alias=alpha&onion=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+        let qr = render_terminal_qr(uri).unwrap();
+        assert!(qr.lines().count() >= 15);
+        assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄'));
+        assert!(render_terminal_qr("").is_err());
     }
 }

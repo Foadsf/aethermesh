@@ -117,24 +117,22 @@ impl LanDiscovery {
                                     .unwrap_or("lan-peer")
                                     .to_string();
                                 let port = info.get_port();
-                                let mut v4_addrs = Vec::new();
-                                let mut v6_addrs = Vec::new();
+                                let mut raw_addrs = Vec::new();
                                 for scoped in info.get_addresses() {
                                     match scoped.to_ip_addr() {
                                         IpAddr::V4(ip) if !ip.is_link_local() => {
-                                            v4_addrs.push(SocketAddr::new(IpAddr::V4(ip), port));
+                                            raw_addrs.push(SocketAddr::new(IpAddr::V4(ip), port));
                                         }
                                         IpAddr::V6(ip)
                                             if !ip.is_unspecified()
                                                 && (ip.segments()[0] & 0xffc0) != 0xfe80 =>
                                         {
-                                            v6_addrs.push(SocketAddr::new(IpAddr::V6(ip), port));
+                                            raw_addrs.push(SocketAddr::new(IpAddr::V6(ip), port));
                                         }
                                         _ => {}
                                     }
                                 }
-                                v4_addrs.extend(v6_addrs);
-                                let addrs = v4_addrs;
+                                let addrs = prioritize_lan_addrs(raw_addrs, &local_ipv4_subnets());
                                 if !addrs.is_empty() {
                                     let _ = tx
                                         .send(DiscoveredLanPeer {
@@ -191,7 +189,8 @@ impl LanDiscovery {
             });
             tasks.push(rx_task.abort_handle());
 
-            // Periodic announcer task (re-enumerates local interfaces on every tick)
+            // Periodic announcer task (re-enumerates local interfaces on every tick so multi-homed
+            // hosts with Ethernet + Wi-Fi emit multicast and subnet broadcasts out EVERY NIC).
             let tx_sock = udp.clone();
             let tx_task = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(4));
@@ -203,20 +202,33 @@ impl LanDiscovery {
 
                     let mcast_dst =
                         SocketAddr::V4(SocketAddrV4::new(LAN_MULTICAST_V4, LAN_DISCOVERY_PORT));
-                    let _ = tx_sock.send_to(&raw, mcast_dst).await;
-
+                    let mut sent_per_iface = false;
+                    let mut seen_ips = HashSet::new();
                     let mut bcasts = HashSet::new();
                     bcasts.insert(Ipv4Addr::BROADCAST);
+
                     if let Ok(ifaces) = if_addrs::get_if_addrs() {
                         for iface in ifaces {
-                            if !iface.is_loopback() {
-                                if let IfAddr::V4(v4) = iface.addr {
-                                    if let Some(bcast) = v4.broadcast {
-                                        bcasts.insert(bcast);
-                                    }
+                            if iface.is_loopback() {
+                                continue;
+                            }
+                            if let IfAddr::V4(v4) = iface.addr {
+                                if v4.ip.is_link_local() || !seen_ips.insert(v4.ip) {
+                                    continue;
+                                }
+                                if send_via_ipv4_interface(v4.ip, v4.broadcast, &raw, mcast_dst) {
+                                    sent_per_iface = true;
+                                }
+                                if let Some(bcast) = v4.broadcast {
+                                    bcasts.insert(bcast);
                                 }
                             }
                         }
+                    }
+
+                    // Fallback on loopback-only hosts or if per-interface sockets were restricted.
+                    if !sent_per_iface {
+                        let _ = tx_sock.send_to(&raw, mcast_dst).await;
                     }
                     for bcast in bcasts {
                         let dst = SocketAddr::V4(SocketAddrV4::new(bcast, LAN_DISCOVERY_PORT));
@@ -229,6 +241,87 @@ impl LanDiscovery {
 
         Ok(Self { mdns, tasks })
     }
+}
+
+fn send_via_ipv4_interface(
+    local_ip: Ipv4Addr,
+    broadcast: Option<Ipv4Addr>,
+    raw: &[u8],
+    mcast_dst: SocketAddr,
+) -> bool {
+    let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+        return false;
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_multicast_loop_v4(true);
+    let _ = sock.set_multicast_ttl_v4(1);
+    if sock.set_multicast_if_v4(&local_ip).is_err() {
+        return false;
+    }
+    if sock.bind(&SocketAddrV4::new(local_ip, 0).into()).is_err() {
+        return false;
+    }
+    let std_udp: std::net::UdpSocket = sock.into();
+    let mcast_ok = std_udp.send_to(raw, mcast_dst).is_ok();
+    if let Some(bcast) = broadcast {
+        let bcast_dst = SocketAddr::V4(SocketAddrV4::new(bcast, LAN_DISCOVERY_PORT));
+        let _ = std_udp.send_to(raw, bcast_dst);
+    }
+    mcast_ok
+}
+
+/// Returns `(ip, netmask)` for every active non-loopback, non-link-local IPv4 interface.
+pub fn local_ipv4_subnets() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for iface in ifaces {
+        if iface.is_loopback() {
+            continue;
+        }
+        if let IfAddr::V4(v4) = iface.addr {
+            if !v4.ip.is_link_local() {
+                out.push((v4.ip, v4.netmask));
+            }
+        }
+    }
+    out
+}
+
+/// Sorts discovered LAN peer addresses so IPv4 addresses sharing a local interface subnet
+/// (exact netmask match first, then `/24` prefix match) come ahead of unreachable RFC1918
+/// interfaces (such as container bridges or unrelated point-to-point Ethernet links) and IPv6.
+pub fn prioritize_lan_addrs(
+    addrs: Vec<SocketAddr>,
+    local_subnets: &[(Ipv4Addr, Ipv4Addr)],
+) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    let mut deduped: Vec<SocketAddr> = addrs.into_iter().filter(|a| seen.insert(*a)).collect();
+
+    deduped.sort_by_key(|addr| match addr.ip() {
+        IpAddr::V4(ip) => {
+            let ip_u32 = u32::from(ip);
+            let exact_subnet = local_subnets.iter().any(|&(local_ip, mask)| {
+                let mask_u32 = u32::from(mask);
+                mask_u32 != 0 && (ip_u32 & mask_u32) == (u32::from(local_ip) & mask_u32)
+            });
+            if exact_subnet {
+                0u8
+            } else {
+                let same_24 = local_subnets
+                    .iter()
+                    .any(|&(local_ip, _)| ip.octets()[..3] == local_ip.octets()[..3]);
+                if same_24 {
+                    1u8
+                } else {
+                    2u8
+                }
+            }
+        }
+        IpAddr::V6(_) => 3u8,
+    });
+    deduped
 }
 
 fn is_local_ip(ip: IpAddr) -> bool {
@@ -304,4 +397,28 @@ fn verify_lan_beacon(pkt: &LanBeaconPacket) -> bool {
         return false;
     };
     vk.verify(&body, &Signature::from_bytes(&sig_arr)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prioritize_lan_addrs_prefers_shared_subnet_over_docker_and_p2p_nics() {
+        let local = vec![(
+            Ipv4Addr::new(192, 168, 2, 15),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )];
+        let candidates: Vec<SocketAddr> = vec![
+            "[2001:db8::5]:41777".parse().unwrap(),
+            "172.17.0.1:41777".parse().unwrap(),
+            "10.42.0.1:41777".parse().unwrap(),
+            "192.168.2.44:41777".parse().unwrap(),
+            "192.168.2.44:41777".parse().unwrap(), // duplicate
+        ];
+        let ordered = prioritize_lan_addrs(candidates, &local);
+        assert_eq!(ordered.len(), 4);
+        assert_eq!(ordered[0], "192.168.2.44:41777".parse().unwrap());
+        assert_eq!(ordered[3], "[2001:db8::5]:41777".parse().unwrap());
+    }
 }

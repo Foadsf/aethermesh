@@ -710,7 +710,13 @@ impl CliNode {
     }
 
     pub async fn reload_avatar(&self) -> Result<Option<String>> {
-        self.engine.reload_own_avatar().await
+        let hash = self.engine.reload_own_avatar_state().await;
+        let eng = self.engine.clone();
+        tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(3), eng.broadcast_profile_meta()).await;
+        });
+        Ok(hash)
     }
 
     pub async fn get_own_avatar(&self) -> Option<AvatarData> {

@@ -1,7 +1,12 @@
 package dev.aethermesh
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.zxing.integration.android.IntentIntegrator
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -11,11 +16,14 @@ import java.io.ByteArrayOutputStream
 class MainActivity : FlutterActivity() {
     companion object {
         private const val REQ_PICK_AVATAR = 41779
+        private const val REQ_CAMERA_FOR_QR = 41780
+        private const val REQ_SCAN_QR = IntentIntegrator.REQUEST_CODE
         private const val MAX_PICK_BYTES = 16 * 1024 * 1024
     }
 
     private var radioBridge: RadioBridge? = null
     private var pendingAvatarResult: MethodChannel.Result? = null
+    private var pendingQrResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -46,13 +54,81 @@ class MainActivity : FlutterActivity() {
                         REQ_PICK_AVATAR
                     )
                 }
+                "scanQrCode" -> {
+                    if (pendingQrResult != null) {
+                        result.error("BUSY", "A QR scan is already active", null)
+                        return@setMethodCallHandler
+                    }
+                    pendingQrResult = result
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        launchFlossQrScanner()
+                    } else {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.CAMERA),
+                            REQ_CAMERA_FOR_QR
+                        )
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
     }
 
+    private fun launchFlossQrScanner() {
+        try {
+            val integrator = IntentIntegrator(this).apply {
+                setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                setPrompt("Scan AetherMesh QR invite")
+                setBeepEnabled(false)
+                setOrientationLocked(false)
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(integrator.createScanIntent(), REQ_SCAN_QR)
+        } catch (err: Exception) {
+            val res = pendingQrResult
+            pendingQrResult = null
+            res?.error("SCAN_FAILED", err.message ?: "Could not launch QR scanner", null)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (requestCode == REQ_CAMERA_FOR_QR) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                launchFlossQrScanner()
+            } else {
+                val res = pendingQrResult
+                pendingQrResult = null
+                res?.error(
+                    "CAMERA_DENIED",
+                    "Camera permission is required to scan QR codes",
+                    null
+                )
+            }
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     @Deprecated("Handled for FlutterActivity compatibility across Android API levels")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_SCAN_QR) {
+            val res = pendingQrResult
+            pendingQrResult = null
+            if (res == null) return
+            val parsed = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+            val contents = parsed?.contents?.trim()
+            res.success(if (contents.isNullOrEmpty()) null else contents)
+            return
+        }
         if (requestCode == REQ_PICK_AVATAR) {
             val res = pendingAvatarResult
             pendingAvatarResult = null
@@ -91,6 +167,8 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         pendingAvatarResult?.success(null)
         pendingAvatarResult = null
+        pendingQrResult?.success(null)
+        pendingQrResult = null
         radioBridge?.shutdown()
         radioBridge = null
         super.onDestroy()

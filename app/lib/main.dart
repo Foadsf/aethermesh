@@ -1924,8 +1924,81 @@ class _MeshShellState extends State<MeshShell>
     );
   }
 
-  Future<void> _openAddRemotePeerDialog() async {
-    final ctrl = TextEditingController();
+  Future<String?> _scanQrCodeNative() async {
+    if (!Platform.isAndroid) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Camera QR scanning is available on Android. Paste an invite URI or ip:port instead.',
+            ),
+          ),
+        );
+      }
+      return null;
+    }
+    try {
+      final scanned = await _mediaMethod.invokeMethod<String>('scanQrCode');
+      final trimmed = scanned?.trim();
+      if (trimmed == null || trimmed.isEmpty) return null;
+      return trimmed;
+    } on PlatformException catch (e) {
+      _addLog('WARN', 'qr', 'QR scan error (${e.code}): ${e.message}');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? 'QR scan failed (${e.code})')),
+        );
+      }
+      return null;
+    } catch (e) {
+      _addLog('ERROR', 'qr', 'QR scan threw: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('QR scan failed: $e')),
+        );
+      }
+      return null;
+    }
+  }
+
+  Future<bool> _connectUnifiedPeer(String rawInput) async {
+    final input = rawInput.trim();
+    if (input.isEmpty) return false;
+    if (!widget.autoBoot) return true;
+    try {
+      await addInternetPeer(uriOrAddress: input);
+      _addLog('INFO', 'mesh', 'Connecting to remote peer target: $input');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Connecting to $input')),
+        );
+      }
+      return true;
+    } catch (e) {
+      _addLog('ERROR', 'mesh', 'Could not add peer ($input): $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not add peer: $e')),
+        );
+      }
+      return false;
+    }
+  }
+
+  Future<void> _handleDirectScanQr() async {
+    HapticFeedback.selectionClick();
+    if (!Platform.isAndroid) {
+      await _openAddRemotePeerDialog();
+      return;
+    }
+    final scanned = await _scanQrCodeNative();
+    if (scanned != null && scanned.isNotEmpty) {
+      await _connectUnifiedPeer(scanned);
+    }
+  }
+
+  Future<void> _openAddRemotePeerDialog({String? initialText}) async {
+    final ctrl = TextEditingController(text: initialText ?? '');
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1936,8 +2009,39 @@ class _MeshShellState extends State<MeshShell>
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Paste an aether:// invite card, a Tor v3 .onion address, or an I2P .b32.i2p address.',
+              'Scan a QR code or paste an aether:// invite, Tor .onion, I2P .b32.i2p, or direct LAN ip:port.',
               style: TextStyle(fontSize: 13, color: AetherPalette.textMuted),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.tonalIcon(
+                    onPressed: () async {
+                      final scanned = await _scanQrCodeNative();
+                      if (scanned != null && scanned.isNotEmpty) {
+                        ctrl.text = scanned;
+                        final ok = await _connectUnifiedPeer(scanned);
+                        if (ok && ctx.mounted) Navigator.pop(ctx);
+                      }
+                    },
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                    label: const Text('Scan QR'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final data = await Clipboard.getData(Clipboard.kTextPlain);
+                    final text = data?.text?.trim();
+                    if (text != null && text.isNotEmpty) {
+                      ctrl.text = text;
+                    }
+                  },
+                  icon: const Icon(Icons.content_paste_rounded, size: 17),
+                  label: const Text('Paste'),
+                ),
+              ],
             ),
             const SizedBox(height: 12),
             TextField(
@@ -1945,7 +2049,7 @@ class _MeshShellState extends State<MeshShell>
               minLines: 2,
               maxLines: 4,
               decoration: InputDecoration(
-                hintText: 'aether://... or xyz.onion',
+                hintText: 'aether://..., xyz.onion, or 192.168.1.42:41802',
                 filled: true,
                 fillColor: AetherPalette.surfaceElevated,
                 border: OutlineInputBorder(
@@ -1969,18 +2073,8 @@ class _MeshShellState extends State<MeshShell>
             onPressed: () async {
               final input = ctrl.text.trim();
               if (input.isEmpty) return;
-              if (widget.autoBoot) {
-                try {
-                  await addInternetPeer(uriOrAddress: input);
-                } catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('Could not add peer: $e')),
-                    );
-                  }
-                }
-              }
-              if (ctx.mounted) Navigator.pop(ctx);
+              final ok = await _connectUnifiedPeer(input);
+              if (ok && ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text('Connect'),
           ),
@@ -2569,6 +2663,14 @@ class _MeshShellState extends State<MeshShell>
         ),
         actions: [
           IconButton(
+            tooltip: 'Add remote peer',
+            onPressed: _openAddRemotePeerDialog,
+            icon: const Icon(
+              Icons.qr_code_scanner_rounded,
+              color: AetherPalette.bleTeal,
+            ),
+          ),
+          IconButton(
             tooltip: 'Profiles & Avatar',
             onPressed: _openProfileSheet,
             icon: _PeerAvatar(
@@ -2843,7 +2945,45 @@ class _MeshShellState extends State<MeshShell>
             });
           },
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(44),
+                  backgroundColor: AetherPalette.torAmethyst,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                ),
+                onPressed: _openAddRemotePeerDialog,
+                icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+                label: const Text('Add Peer'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 44),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+              ),
+              onPressed: _handleDirectScanQr,
+              icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+              label: const Text('Scan QR'),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filledTonal(
+              tooltip: 'My QR Card',
+              style: IconButton.styleFrom(
+                minimumSize: const Size(44, 44),
+                backgroundColor: AetherPalette.surfaceElevated,
+              ),
+              onPressed: _showMyInviteQrDialog,
+              icon: const Icon(Icons.qr_code_2_rounded, size: 20),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
           child: Text(
@@ -2864,26 +3004,48 @@ class _MeshShellState extends State<MeshShell>
               borderRadius: BorderRadius.circular(18),
               border: Border.all(color: AetherPalette.border),
             ),
-            child: const Column(
+            child: Column(
               children: [
-                Icon(
+                const Icon(
                   Icons.bluetooth_searching_rounded,
                   size: 32,
                   color: AetherPalette.textMuted,
                 ),
-                SizedBox(height: 10),
-                Text(
+                const SizedBox(height: 10),
+                const Text(
                   'Listening for nearby devices',
                   style: TextStyle(fontWeight: FontWeight.w500),
                 ),
-                SizedBox(height: 4),
-                Text(
-                  'Open AetherMesh on another phone or PC — works offline over BLE/Wi-Fi, on any router, or globally over Tor & I2P.',
+                const SizedBox(height: 4),
+                const Text(
+                  'Open AetherMesh on another phone or PC, or connect directly over Tor, I2P, or LAN IP.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12,
                     color: AetherPalette.textMuted,
                   ),
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: AetherPalette.torAmethyst,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: _openAddRemotePeerDialog,
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: const Text('Add Remote Peer'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _showMyInviteQrDialog,
+                      icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                      label: const Text('My QR Card'),
+                    ),
+                  ],
                 ),
               ],
             ),

@@ -41,6 +41,7 @@ iroh = "1.0"
 lru = "0.12"
 mdns-sd = "0.22.0"
 postcard = { version = "1.1", features = ["alloc"] }
+qrcode = { version = "0.14", default-features = false }
 quinn = "0.11.12"
 rand = "0.8"
 rcgen = "0.13"

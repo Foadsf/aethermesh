@@ -59,11 +59,30 @@ if [[ -f "$APP_DIR/android/app/src/main/kotlin/dev/aethermesh/aethermesh/MainAct
   rm -f "$APP_DIR/android/app/src/main/kotlin/dev/aethermesh/aethermesh/MainActivity.kt"
 fi
 
-# Align Android applicationId & namespace to dev.aethermesh
+# Align Android applicationId & namespace to dev.aethermesh and inject FLOSS ZXing QR dependency
 for gradle_file in "$APP_DIR/android/app/build.gradle.kts" "$APP_DIR/android/app/build.gradle"; do
   if [[ -f "$gradle_file" ]]; then
     sed -i.bak 's/dev\.aethermesh\.aethermesh/dev.aethermesh/g' "$gradle_file"
     rm -f "${gradle_file}.bak"
+    if ! grep -q "zxing-android-embedded" "$gradle_file"; then
+      if [[ "$gradle_file" == *.kts ]]; then
+        cat >> "$gradle_file" <<'EOF'
+
+dependencies {
+    // Pure FLOSS Apache-2.0 QR scanner (zero Google Play Services / MLKit)
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+}
+EOF
+      else
+        cat >> "$gradle_file" <<'EOF'
+
+dependencies {
+    // Pure FLOSS Apache-2.0 QR scanner (zero Google Play Services / MLKit)
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+}
+EOF
+      fi
+    fi
   fi
 done
 
