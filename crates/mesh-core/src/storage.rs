@@ -88,7 +88,13 @@ pub struct StoredPeer {
 pub struct PeerBook {
     path: PathBuf,
     peers: HashMap<NodeId, StoredPeer>,
+    /// Something worth a disk write changed since the last `save`.
+    dirty: bool,
 }
+
+/// `last_seen_ms` only orders eviction, so on its own it is persisted at most this often. Every
+/// beacon updates it; writing the file each time cost flash-based nodes gigabytes a day.
+const LAST_SEEN_PERSIST_MS: u64 = 60 * 60_000;
 
 impl PeerBook {
     pub fn load(data_dir: &Path) -> Result<Self> {
@@ -108,7 +114,11 @@ impl PeerBook {
             }
         }
 
-        Ok(Self { path, peers })
+        Ok(Self {
+            path,
+            peers,
+            dirty: false,
+        })
     }
 
     pub fn upsert(
@@ -122,6 +132,15 @@ impl PeerBook {
         if sanitized.is_empty() {
             return;
         }
+        if let Some(known) = self.peers.get_mut(&node_id) {
+            if known.alias == alias
+                && known.endpoints == sanitized
+                && now_ms.saturating_sub(known.last_seen_ms) < LAST_SEEN_PERSIST_MS
+            {
+                return;
+            }
+        }
+        self.dirty = true;
         self.peers.insert(
             node_id,
             StoredPeer {
@@ -142,11 +161,17 @@ impl PeerBook {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
+    /// Writes the book if it changed; otherwise does nothing.
+    pub fn save(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
         let raw_map: HashMap<String, &StoredPeer> =
             self.peers.iter().map(|(k, v)| (hex_encode(k), v)).collect();
         let json = serde_json::to_vec_pretty(&raw_map)?;
-        atomic_write(&self.path, &json)
+        atomic_write(&self.path, &json)?;
+        self.dirty = false;
+        Ok(())
     }
 
     /// Samples up to `limit` overlay peers randomly for organic k-regular mesh growth.
@@ -535,6 +560,39 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_book_is_written_only_when_something_changed() {
+        let dir = std::env::temp_dir().join(format!("aethermesh-test-{}", rand::random::<u64>()));
+        let mut book = PeerBook::load(&dir).unwrap();
+        let onion = |s: &str| OverlayEndpoints {
+            onion_v3: Some(format!("{s}.onion")),
+            ..Default::default()
+        };
+        let file = dir.join("peers.json");
+        book.upsert([1; 32], "a".into(), onion("x"), 1_000);
+        book.save().unwrap();
+        fs::remove_file(&file).unwrap();
+
+        book.upsert([1; 32], "a".into(), onion("x"), 6_000);
+        book.save().unwrap();
+        assert!(!file.exists(), "a repeated beacon must not touch the disk");
+
+        book.upsert([1; 32], "a".into(), onion("y"), 7_000);
+        book.save().unwrap();
+        assert!(file.exists(), "a new address must be saved");
+        fs::remove_file(&file).unwrap();
+
+        book.upsert(
+            [1; 32],
+            "a".into(),
+            onion("y"),
+            7_000 + LAST_SEEN_PERSIST_MS,
+        );
+        book.save().unwrap();
+        assert!(file.exists(), "last_seen is refreshed once an hour");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn identity_and_peerbook_persist_across_reloads() {

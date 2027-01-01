@@ -732,7 +732,7 @@ pub async fn start_mesh(
             tokio::select! {
                 _ = beacon_shutdown.changed() => break,
                 _ = tick.tick() => {
-                    let _ = beacon_eng.broadcast_beacon().await;
+                    let _ = beacon_eng.beacon_tick().await;
                     // Evict peers that stopped beaconing so the UI and QUIC link table stay accurate.
                     let _ = beacon_eng.prune_stale_peers().await;
                 }

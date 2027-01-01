@@ -7,7 +7,7 @@ use crate::wire::*;
 use anyhow::Result;
 use async_trait::async_trait;
 use lru::LruCache;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -34,6 +34,9 @@ const LOCAL_PEER_TTL_MS: u64 = 90_000;
 const LOCAL_LINK_HOLD_MS: u64 = 15_000;
 /// Tor/I2P links have much higher and burstier latency, so their peers get a longer grace period.
 const OVERLAY_PEER_TTL_MS: u64 = 180_000;
+/// How often a periodic tick also announces over Tor/I2P and repeats the avatar hash. Local beacons
+/// stay at every tick; overlay ones cost a circuit write per peer, and six still fit in the TTL.
+const OVERLAY_BEACON_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerMode {
@@ -150,6 +153,9 @@ struct EngineState {
     pending_dms: HashMap<NodeId, Vec<(MeshEnvelope, LinkKind)>>,
     last_rekey_req: HashMap<NodeId, Instant>,
     last_avatar_req: HashMap<NodeId, (String, Instant)>,
+    last_full_beacon: Option<Instant>,
+    /// Peers present at the last full beacon; a new one gets the next full beacon at once.
+    announced_to: HashSet<NodeId>,
     avatar_db: Option<MeshDb>,
     own_avatar: Option<AvatarData>,
     peer_avatars: HashMap<NodeId, AvatarData>,
@@ -205,6 +211,8 @@ impl MeshEngine {
                 pending_dms: HashMap::new(),
                 last_rekey_req: HashMap::new(),
                 last_avatar_req: HashMap::new(),
+                last_full_beacon: None,
+                announced_to: HashSet::new(),
                 avatar_db: None,
                 own_avatar: None,
                 peer_avatars: HashMap::new(),
@@ -1309,8 +1317,28 @@ impl MeshEngine {
     /// Broadcasts a local beacon (with LAN addresses + PEX) to local radios and a strictly
     /// sanitized beacon (ZERO LAN IPs or clearnet Iroh IDs) to anonymous Tor/I2P overlays.
     pub async fn broadcast_beacon(&self) -> Result<()> {
-        let (alias, caps, known_bundles, privacy_profile, quic_port) = {
+        self.send_beacon(true).await
+    }
+
+    /// The periodic (5 s) beacon: local radios every time, overlays and avatar hash only every
+    /// `OVERLAY_BEACON_INTERVAL` or when a peer has appeared since.
+    pub async fn beacon_tick(&self) -> Result<()> {
+        let full = {
             let st = self.state.lock().await;
+            st.last_full_beacon
+                .is_none_or(|at| at.elapsed() >= OVERLAY_BEACON_INTERVAL)
+                || st.peers.keys().any(|id| !st.announced_to.contains(id))
+        };
+        self.send_beacon(full).await
+    }
+
+    async fn send_beacon(&self, full: bool) -> Result<()> {
+        let (alias, caps, known_bundles, privacy_profile, quic_port) = {
+            let mut st = self.state.lock().await;
+            if full {
+                st.last_full_beacon = Some(Instant::now());
+                st.announced_to = st.peers.keys().copied().collect();
+            }
             (
                 st.alias.clone(),
                 st.local_caps,
@@ -1340,6 +1368,9 @@ impl MeshEngine {
             .broadcast_quic_envelope(local_raw.clone(), None)
             .await;
         let _ = self.transport.broadcast_ble_envelope(local_raw).await;
+        if !full {
+            return Ok(());
+        }
 
         // 2. If this profile has an avatar configured, advertise its SHA-256 hash over QUIC first
         // so LAN peers receive avatars immediately without waiting on anonymous overlay circuits.
@@ -1900,6 +1931,34 @@ mod tests {
         let beacon = tb.drain_ble().remove(0);
         a.ingest_envelope(&beacon, link).await.unwrap();
         (a, ta, b_id, a_rx)
+    }
+
+    #[tokio::test]
+    async fn periodic_ticks_use_the_overlay_sparingly() {
+        let (a, a_sim, _b, _rx) = engine_pair_with_beacon(LinkKind::LanWifi).await;
+        a.beacon_tick().await.unwrap();
+        let _ = (a_sim.drain_ble(), a_sim.drain_overlay());
+
+        for _ in 0..5 {
+            a.beacon_tick().await.unwrap();
+        }
+        assert_eq!(
+            a_sim.drain_ble().len(),
+            5,
+            "local beacons go out every tick"
+        );
+        assert!(a_sim.drain_overlay().is_empty(), "overlay beacons do not");
+
+        a.state.lock().await.announced_to.clear();
+        a.beacon_tick().await.unwrap();
+        assert!(!a_sim.drain_overlay().is_empty(), "a new peer gets one now");
+
+        a.state.lock().await.last_full_beacon = Instant::now().checked_sub(OVERLAY_BEACON_INTERVAL);
+        a.beacon_tick().await.unwrap();
+        assert!(
+            !a_sim.drain_overlay().is_empty(),
+            "and so does the interval"
+        );
     }
 
     #[tokio::test]

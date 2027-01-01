@@ -566,7 +566,7 @@ impl CliNode {
                 tokio::select! {
                     _ = beacon_shutdown.changed() => break,
                     _ = tick.tick() => {
-                        let _ = beacon_eng.broadcast_beacon().await;
+                        let _ = beacon_eng.beacon_tick().await;
                         let lost = beacon_eng.prune_stale_peers().await;
                         if !lost.is_empty() {
                             debug!(count = lost.len(), "Pruned stale peers");
