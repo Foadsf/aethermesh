@@ -4,7 +4,10 @@ mod node;
 use anyhow::{bail, Result};
 use clap::{ArgAction, Parser, Subcommand};
 use ipc::{send_ipc_request, serve_unix_ipc, IpcRequest};
-use mesh_core::wire::QUIC_PORT;
+use mesh_core::profile::{
+    clear_profile_avatar, create_profile, delete_profile, list_profiles, resolve_profile_dir,
+    set_profile_avatar_from_file, show_profile, ProfileSummary,
+};
 use node::{CliEvent, CliNode, NodeConfig, NodeStatus, PeerInfo};
 use serde_json::Value;
 use std::io::{self, IsTerminal, Read, Write};
@@ -22,11 +25,15 @@ use tracing_subscriber::EnvFilter;
     about = "Headless AetherMesh P2P node daemon & scriptable CLI for Linux x86-64 / aarch64"
 )]
 struct Cli {
-    /// Persistent data directory (identity.bin, alias.txt, peers.json, socket)
+    /// Persistent base data directory (identity.bin, mesh.db, profiles/<name>/, socket)
     #[arg(long, global = true, env = "AETHERMESH_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
-    /// Daemon UNIX socket path (default: <data-dir>/aethermeshd.sock)
+    /// Named profile under <data-dir>/profiles/<name> (omit to use legacy root <data-dir>)
+    #[arg(long, global = true, env = "AETHERMESH_PROFILE")]
+    profile: Option<String>,
+
+    /// Daemon UNIX socket path (default: <profile-dir>/aethermeshd.sock)
     #[arg(long, global = true, env = "AETHERMESH_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -50,13 +57,17 @@ struct Cli {
 enum Command {
     /// Run persistent headless AetherMesh node with local UNIX socket IPC
     Daemon {
-        /// Human-readable node alias (persisted in <data-dir>/alias.txt)
+        /// Human-readable node alias (persisted in <profile-dir>/alias.txt)
         #[arg(long)]
         alias: Option<String>,
 
-        /// QUIC UDP port (default 41777; 0 = ephemeral)
-        #[arg(long, default_value_t = QUIC_PORT)]
-        port: u16,
+        /// Ingest/update this profile's avatar image (PNG/JPEG/WebP) on startup
+        #[arg(long)]
+        avatar: Option<PathBuf>,
+
+        /// QUIC UDP port (default: saved profile port, deterministic per-profile port, or 41777; 0 = ephemeral)
+        #[arg(long, visible_alias = "quic-port")]
+        port: Option<u16>,
 
         /// Enable embedded Tor v3 onion overlay (global NAT-free reachability)
         #[arg(long)]
@@ -154,6 +165,12 @@ enum Command {
         target: String,
     },
 
+    /// Manage isolated local profiles and profile pictures (avatars)
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommand,
+    },
+
     /// Gracefully stop the running daemon
     Stop,
 
@@ -162,8 +179,13 @@ enum Command {
         #[arg(long)]
         alias: Option<String>,
 
-        #[arg(long, default_value_t = QUIC_PORT)]
-        port: u16,
+        /// Ingest/update this profile's avatar image (PNG/JPEG/WebP) on startup
+        #[arg(long)]
+        avatar: Option<PathBuf>,
+
+        /// QUIC UDP port (0 = ephemeral)
+        #[arg(long, visible_alias = "quic-port")]
+        port: Option<u16>,
 
         #[arg(long, default_value = "nearby")]
         channel: String,
@@ -185,6 +207,75 @@ enum Command {
 
         #[arg(long = "peer")]
         peers: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileCommand {
+    /// List all local profiles under <data-dir>/profiles/ (plus legacy default if present)
+    List {
+        /// Emit machine-readable JSON array
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Create a new named profile with an isolated identity, SQLite store, and optional avatar
+    Create {
+        /// Safe profile slug ([a-zA-Z0-9_-]{1,48})
+        name: String,
+
+        /// Initial human-readable alias (defaults to profile name)
+        #[arg(long)]
+        alias: Option<String>,
+
+        /// Initial profile picture (PNG, JPEG, or WebP)
+        #[arg(long)]
+        avatar: Option<PathBuf>,
+
+        /// Saved QUIC UDP port for this profile (0 = ephemeral)
+        #[arg(long)]
+        quic_port: Option<u16>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show details for a named profile (or active --profile / legacy default)
+    Show {
+        /// Profile name (omit to inspect --profile or legacy default data-dir)
+        name: Option<String>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Set or replace the avatar image for --profile (or legacy default profile)
+    SetAvatar {
+        /// Path to PNG, JPEG, or WebP image file
+        path: PathBuf,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove the avatar image for --profile (or legacy default profile)
+    ClearAvatar {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Permanently delete a named profile and its local keys/database
+    Delete {
+        /// Profile name to delete
+        name: String,
+
+        /// Confirm permanent deletion
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -254,7 +345,9 @@ async fn main() -> Result<()> {
         cli.log_file.as_deref(),
     )?;
 
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let base_data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let profile_name = cli.profile.clone();
+    let data_dir = resolve_profile_dir(&base_data_dir, profile_name.as_deref())?;
     let socket_path = cli
         .socket
         .unwrap_or_else(|| data_dir.join("aethermeshd.sock"));
@@ -262,6 +355,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Daemon {
             alias,
+            avatar,
             port,
             tor,
             i2p,
@@ -272,7 +366,9 @@ async fn main() -> Result<()> {
         } => {
             let node = CliNode::start(NodeConfig {
                 data_dir: data_dir.clone(),
+                profile: profile_name,
                 alias,
+                avatar_path: avatar,
                 quic_port: port,
                 enable_tor: tor,
                 enable_i2p: i2p,
@@ -402,12 +498,18 @@ async fn main() -> Result<()> {
                     println!("No peers connected.");
                 } else {
                     for p in peers {
+                        let av = p
+                            .avatar_hash
+                            .as_deref()
+                            .map(|h| &h[..h.len().min(8)])
+                            .unwrap_or("-");
                         println!(
-                            "{}  {}  tier={}  noise={}  onion={}",
+                            "{}  {}  tier={}  noise={}  avatar={}  onion={}",
                             &p.id[..12],
                             p.alias,
                             p.link_tier,
                             if p.noise_ready { "ready" } else { "pending" },
+                            av,
                             p.onion_address.as_deref().unwrap_or("-")
                         );
                     }
@@ -423,9 +525,17 @@ async fn main() -> Result<()> {
             } else {
                 let st: NodeStatus = serde_json::from_value(data)?;
                 println!("node_id:   {}", st.node_id);
+                if let Some(prof) = &st.profile {
+                    println!("profile:   {prof}");
+                }
                 println!("alias:     {}", st.alias);
                 println!("quic_port: {}", st.quic_port);
                 println!("lan_addrs: {}", st.lan_addrs.join(", "));
+                if let Some(hash) = &st.avatar_hash {
+                    println!("avatar:    {}", &hash[..hash.len().min(16)]);
+                } else {
+                    println!("avatar:    -");
+                }
                 println!(
                     "peers:     {} (lan={} p2p={} tor={} i2p={} queued={})",
                     st.peers,
@@ -459,6 +569,131 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
+        Command::Profile { action } => match action {
+            ProfileCommand::List { json } => {
+                let profiles = list_profiles(&base_data_dir)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&profiles)?);
+                } else if profiles.is_empty() {
+                    println!("No profiles found in {}.", base_data_dir.display());
+                } else {
+                    for p in profiles {
+                        print_profile_row(&p);
+                    }
+                }
+                Ok(())
+            }
+            ProfileCommand::Create {
+                name,
+                alias,
+                avatar,
+                quic_port,
+                json,
+            } => {
+                let created = create_profile(
+                    &base_data_dir,
+                    &name,
+                    alias.as_deref(),
+                    avatar.as_deref(),
+                    quic_port,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&created)?);
+                } else {
+                    print_profile_detail(&created);
+                }
+                Ok(())
+            }
+            ProfileCommand::Show { name, json } => {
+                let target = name.as_deref().or(profile_name.as_deref());
+                let summary = show_profile(&base_data_dir, target)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary)?);
+                } else {
+                    print_profile_detail(&summary);
+                }
+                Ok(())
+            }
+            ProfileCommand::SetAvatar { path, json } => {
+                let av = set_profile_avatar_from_file(&data_dir, &path)?;
+                let notified = if socket_path.exists() {
+                    send_ipc_request(&socket_path, &IpcRequest::ReloadAvatar)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "profile": profile_name.as_deref().unwrap_or("default"),
+                            "data_dir": data_dir.display().to_string(),
+                            "has_avatar": true,
+                            "avatar_hash": av.avatar_hash,
+                            "mime_type": av.mime_type,
+                            "bytes": av.data.len(),
+                            "daemon_notified": notified,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "avatar set ({}, {} bytes, sha256={}..){}",
+                        av.mime_type,
+                        av.data.len(),
+                        &av.avatar_hash[..16],
+                        if notified {
+                            " [live daemon updated]"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                Ok(())
+            }
+            ProfileCommand::ClearAvatar { json } => {
+                clear_profile_avatar(&data_dir)?;
+                let notified = if socket_path.exists() {
+                    send_ipc_request(&socket_path, &IpcRequest::ReloadAvatar)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "profile": profile_name.as_deref().unwrap_or("default"),
+                            "data_dir": data_dir.display().to_string(),
+                            "has_avatar": false,
+                            "daemon_notified": notified,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "avatar cleared{}",
+                        if notified {
+                            " [live daemon updated]"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                Ok(())
+            }
+            ProfileCommand::Delete { name, yes } => {
+                if !yes {
+                    bail!(
+                        "refusing to delete profile '{name}' without --yes (deletes keys and local database)"
+                    );
+                }
+                delete_profile(&base_data_dir, &name)?;
+                println!("deleted profile '{name}'");
+                Ok(())
+            }
+        },
+
         Command::Stop => {
             let _ = send_ipc_request(&socket_path, &IpcRequest::Stop).await?;
             println!("daemon stopping");
@@ -467,6 +702,7 @@ async fn main() -> Result<()> {
 
         Command::Stdio {
             alias,
+            avatar,
             port,
             channel,
             to,
@@ -478,7 +714,9 @@ async fn main() -> Result<()> {
         } => {
             let node = CliNode::start(NodeConfig {
                 data_dir,
+                profile: profile_name,
                 alias,
+                avatar_path: avatar,
                 quic_port: port,
                 enable_tor: tor,
                 enable_i2p: i2p,
@@ -566,6 +804,52 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn print_profile_row(p: &ProfileSummary) {
+    let id_short = p
+        .node_id
+        .as_deref()
+        .map(|s| &s[..s.len().min(12)])
+        .unwrap_or("-");
+    let av = p
+        .avatar_hash
+        .as_deref()
+        .map(|h| &h[..h.len().min(8)])
+        .unwrap_or("-");
+    let port = p
+        .quic_port
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "auto".into());
+    println!(
+        "{:<16}  id={}  alias={}  port={}  avatar={}",
+        p.name,
+        id_short,
+        p.alias.as_deref().unwrap_or("-"),
+        port,
+        av
+    );
+}
+
+fn print_profile_detail(p: &ProfileSummary) {
+    println!("profile:   {}", p.name);
+    println!("default:   {}", p.is_default);
+    println!("data_dir:  {}", p.data_dir);
+    println!("node_id:   {}", p.node_id.as_deref().unwrap_or("-"));
+    println!("alias:     {}", p.alias.as_deref().unwrap_or("-"));
+    println!(
+        "quic_port: {}",
+        p.quic_port
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "auto".into())
+    );
+    println!(
+        "avatar:    {}",
+        p.avatar_hash
+            .as_deref()
+            .map(|h| format!("{} ({})", h, p.avatar_mime.as_deref().unwrap_or("image")))
+            .unwrap_or_else(|| "-".into())
+    );
 }
 
 fn read_message_text(parts: &[String], force_stdin: bool) -> Result<String> {
@@ -669,8 +953,10 @@ mod tests {
 
         let node_b = CliNode::start(NodeConfig {
             data_dir: dir_b.clone(),
+            profile: None,
             alias: Some("foad-phone".into()),
-            quic_port: 0,
+            avatar_path: None,
+            quic_port: Some(0),
             enable_tor: false,
             enable_i2p: false,
             enable_ble: false,
@@ -683,8 +969,10 @@ mod tests {
 
         let node_a = CliNode::start(NodeConfig {
             data_dir: dir_a.clone(),
+            profile: None,
             alias: Some("q6a-bot".into()),
-            quic_port: 0,
+            avatar_path: None,
+            quic_port: Some(0),
             enable_tor: false,
             enable_i2p: false,
             enable_ble: false,
@@ -763,6 +1051,226 @@ mod tests {
             got_dm.1, node_b_id,
             "incoming DM channel must equal sender node_id"
         );
+
+        node_a.shutdown();
+        node_b.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn make_test_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        // Minimal valid 2x2 RGB PNG constructed cleanly without extra dev-deps.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fn write_chunk(dst: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            dst.extend_from_slice(kind);
+            dst.extend_from_slice(data);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &byte in kind.iter().chain(data.iter()) {
+                crc ^= byte as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            dst.extend_from_slice(&(!crc).to_be_bytes());
+        }
+        // IHDR: 1x1, 8-bit RGB
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        write_chunk(&mut buf, b"IHDR", &ihdr);
+        // Raw uncompressed zlib block for 1 scanline: filter=0 + (r, g, b)
+        let raw_scan = [0u8, r, g, b];
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &byte in &raw_scan {
+            s1 = (s1 + byte as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF];
+        zlib.extend_from_slice(&raw_scan);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        write_chunk(&mut buf, b"IDAT", &zlib);
+        write_chunk(&mut buf, b"IEND", &[]);
+        buf
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_local_profiles_discover_dm_and_sync_avatars() {
+        let base = std::env::temp_dir().join(format!(
+            "aethermesh-multiprofile-e2e-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let png_alpha = make_test_png(0x2D, 0xD4, 0xBF);
+        let png_beta = make_test_png(0x38, 0xBD, 0xF8);
+        let img_alpha = base.join("alpha.png");
+        let img_beta = base.join("beta.png");
+        std::fs::write(&img_alpha, &png_alpha).unwrap();
+        std::fs::write(&img_beta, &png_beta).unwrap();
+
+        let prof_a =
+            create_profile(&base, "alpha", Some("AlphaBot"), Some(&img_alpha), Some(0)).unwrap();
+        let prof_b =
+            create_profile(&base, "beta", Some("BetaBot"), Some(&img_beta), Some(0)).unwrap();
+        assert_ne!(prof_a.node_id, prof_b.node_id);
+        assert!(prof_a.has_avatar);
+        assert!(prof_b.has_avatar);
+
+        let dir_a = resolve_profile_dir(&base, Some("alpha")).unwrap();
+        let dir_b = resolve_profile_dir(&base, Some("beta")).unwrap();
+
+        let node_a = CliNode::start(NodeConfig {
+            data_dir: dir_a.clone(),
+            profile: Some("alpha".into()),
+            alias: None,
+            avatar_path: None,
+            quic_port: None,
+            enable_tor: false,
+            enable_i2p: false,
+            enable_ble: false,
+            enable_lan_discovery: true,
+            initial_peers: vec![],
+        })
+        .await
+        .unwrap();
+
+        let node_b = CliNode::start(NodeConfig {
+            data_dir: dir_b.clone(),
+            profile: Some("beta".into()),
+            alias: None,
+            avatar_path: None,
+            quic_port: None,
+            enable_tor: false,
+            enable_i2p: false,
+            enable_ble: false,
+            enable_lan_discovery: true,
+            initial_peers: vec![],
+        })
+        .await
+        .unwrap();
+
+        let st_a = node_a.status().await;
+        let st_b = node_b.status().await;
+        assert_ne!(st_a.quic_port, st_b.quic_port);
+        assert_eq!(st_a.profile.as_deref(), Some("alpha"));
+        assert_eq!(st_b.profile.as_deref(), Some("beta"));
+        assert!(st_a.has_avatar);
+        assert!(st_b.has_avatar);
+        assert_eq!(node_a.get_own_avatar().await.unwrap().data, png_alpha);
+        assert_eq!(node_b.get_own_avatar().await.unwrap().data, png_beta);
+
+        let mut rx_a = node_a.subscribe();
+        let mut rx_b = node_b.subscribe();
+
+        // Wait for automatic same-host LAN discovery + Noise-XX + mutual avatar sync.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let a_sees_b = node_a
+                .peers()
+                .await
+                .iter()
+                .any(|p| p.id == st_b.node_id && p.has_avatar);
+            let b_sees_a = node_b
+                .peers()
+                .await
+                .iter()
+                .any(|p| p.id == st_a.node_id && p.has_avatar);
+            let a_has_b_bytes = node_a
+                .get_peer_avatar(&st_b.node_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let b_has_a_bytes = node_b
+                .get_peer_avatar(&st_a.node_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if a_sees_b && b_sees_a && a_has_b_bytes && b_has_a_bytes {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "profiles failed to discover each other and sync avatars (a_sees_b={a_sees_b}, b_sees_a={b_sees_a}, a_has_b={a_has_b_bytes}, b_has_a={b_has_a_bytes})"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Verify synced avatar bytes match each peer's original PNG bytes and SHA-256 hash.
+        let synced_b_on_a = node_a
+            .get_peer_avatar(&st_b.node_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let synced_a_on_b = node_b
+            .get_peer_avatar(&st_a.node_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced_b_on_a.data, png_beta);
+        assert_eq!(synced_b_on_a.mime_type, "image/png");
+        assert_eq!(Some(synced_b_on_a.avatar_hash), prof_b.avatar_hash);
+        assert_eq!(synced_a_on_b.data, png_alpha);
+        assert_eq!(synced_a_on_b.mime_type, "image/png");
+        assert_eq!(Some(synced_a_on_b.avatar_hash), prof_a.avatar_hash);
+
+        // Exchange Noise-XX encrypted DMs in both directions.
+        node_a
+            .send_message(Some("BetaBot"), "nearby", "hello from alpha")
+            .await
+            .unwrap();
+        let dm_at_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CliEvent::Message {
+                    from_alias,
+                    channel,
+                    text,
+                    ..
+                }) = rx_b.recv().await
+                {
+                    if text == "hello from alpha" {
+                        return (from_alias, channel, text);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(dm_at_b.0, "AlphaBot");
+        assert_eq!(dm_at_b.1, st_a.node_id);
+
+        node_b
+            .send_message(Some("AlphaBot"), "nearby", "reply from beta")
+            .await
+            .unwrap();
+        let dm_at_a = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(CliEvent::Message {
+                    from_alias,
+                    channel,
+                    text,
+                    ..
+                }) = rx_a.recv().await
+                {
+                    if text == "reply from beta" {
+                        return (from_alias, channel, text);
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(dm_at_a.0, "BetaBot");
+        assert_eq!(dm_at_a.1, st_b.node_id);
 
         node_a.shutdown();
         node_b.shutdown();

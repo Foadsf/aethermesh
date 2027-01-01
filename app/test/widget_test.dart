@@ -217,4 +217,34 @@ void main() {
       );
     },
   );
+
+  test('avatar helpers and profile slug validation work deterministically', () {
+    expect(avatarInitials('Alpha Bot'), 'AB');
+    expect(avatarInitials('node-01'), 'N0');
+    expect(avatarInitials('solo'), 'SO');
+    expect(avatarInitials(''), '?');
+    expect(avatarColorForSeed('peer-a'), avatarColorForSeed('peer-a'));
+
+    expect(isValidProfileSlug('alpha'), isTrue);
+    expect(isValidProfileSlug('work_node-01'), isTrue);
+    expect(isValidProfileSlug(''), isFalse);
+    expect(isValidProfileSlug('../escape'), isFalse);
+    expect(isValidProfileSlug('bad space'), isFalse);
+  });
+
+  testWidgets(
+    'Profile & Avatar sheet opens from AppBar and offers profile creation',
+    (tester) async {
+      await tester.pumpWidget(const AetherMeshApp(autoBoot: false));
+      await tester.pump();
+
+      await tester.tap(find.byTooltip('Profiles & Avatar'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.text('Profile & Avatar'), findsOneWidget);
+      expect(find.text('Set Picture'), findsOneWidget);
+      expect(find.text('New Profile'), findsOneWidget);
+    },
+  );
 }

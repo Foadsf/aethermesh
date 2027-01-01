@@ -1,27 +1,42 @@
 use crate::frb_generated::StreamSink;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use mesh_core::avatar::prepare_avatar_bytes;
 use mesh_core::engine::{MeshEngine, MeshEvent, PowerMode, PrivacyProfile, TransportBackend};
 use mesh_core::lan_discovery::{local_lan_quic_addrs, LanDiscovery};
 use mesh_core::overlay::InboundOverlayPacket;
+use mesh_core::profile::{
+    create_profile as core_create_profile, delete_profile as core_delete_profile,
+    get_active_profile as core_get_active_profile, list_profiles as core_list_profiles,
+    load_profile_metadata, resolve_profile_quic_port,
+    set_active_profile as core_set_active_profile, ProfileSummary,
+};
 use mesh_core::quic_plane::{InboundQuicPacket, QuicPlane};
-use mesh_core::storage::{load_or_create_identity, PeerBook, MAX_OVERLAY_PEERS};
+use mesh_core::storage::{load_or_create_identity, MeshDb, PeerBook, MAX_OVERLAY_PEERS};
 use mesh_core::wire::{
-    fragment_for_ble, hex_encode, LinkKind, MeshInvite, NodeId, OverlayEndpoints, RadioCaps,
-    WifiLinkMode, QUIC_PORT,
+    fragment_for_ble, hex_decode_32, hex_encode, LinkKind, MeshInvite, NodeId, OverlayEndpoints,
+    RadioCaps, WifiLinkMode, QUIC_PORT,
 };
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
 
 #[cfg(feature = "i2p")]
 use mesh_core::i2p_overlay::I2pOverlay;
 #[cfg(feature = "tor")]
 use mesh_core::tor_overlay::TorOverlay;
 
-static RUNTIME: OnceLock<Arc<MeshRuntime>> = OnceLock::new();
+static RUNTIME: OnceLock<RwLock<Option<Arc<MeshRuntime>>>> = OnceLock::new();
+
+fn runtime_slot() -> &'static RwLock<Option<Arc<MeshRuntime>>> {
+    RUNTIME.get_or_init(|| RwLock::new(None))
+}
+
+async fn current_runtime() -> Option<Arc<MeshRuntime>> {
+    runtime_slot().read().await.clone()
+}
 
 #[derive(Debug, Clone)]
 pub struct UiPeer {
@@ -31,6 +46,27 @@ pub struct UiPeer {
     pub link_tier: u8,
     pub onion_address: Option<String>,
     pub garlic_destination: Option<String>,
+    pub avatar_hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiAvatar {
+    pub avatar_hash: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiProfile {
+    pub name: String,
+    pub is_default: bool,
+    pub is_active: bool,
+    pub data_dir: String,
+    pub node_id_hex: Option<String>,
+    pub alias: Option<String>,
+    pub quic_port: Option<u16>,
+    pub has_avatar: bool,
+    pub avatar_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +75,12 @@ pub enum UiEvent {
     /// A peer stopped beaconing and expired from the mesh; remove it from the UI.
     PeerLost {
         id_hex: String,
+    },
+    /// A peer's profile picture was fetched and cached locally; call `get_peer_avatar`.
+    PeerAvatarUpdated {
+        id_hex: String,
+        avatar_hash: String,
+        mime_type: String,
     },
     Message {
         from_alias: String,
@@ -299,6 +341,7 @@ impl TransportBackend for BridgeTransport {
 
 struct MeshRuntime {
     data_dir: PathBuf,
+    db: MeshDb,
     engine: Arc<MeshEngine>,
     quic: Arc<QuicPlane>,
     transport: Arc<BridgeTransport>,
@@ -306,7 +349,23 @@ struct MeshRuntime {
     overlay_in_tx: mpsc::Sender<InboundOverlayPacket>,
     ui_tx: broadcast::Sender<UiEvent>,
     peer_book: Arc<Mutex<PeerBook>>,
+    shutdown_tx: watch::Sender<bool>,
     _lan_discovery: Option<LanDiscovery>,
+}
+
+impl MeshRuntime {
+    fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.quic.close();
+    }
+}
+
+pub async fn stop_mesh() -> Result<()> {
+    let prev = runtime_slot().write().await.take();
+    if let Some(rt) = prev {
+        rt.shutdown();
+    }
+    Ok(())
 }
 
 pub async fn start_mesh(
@@ -318,31 +377,49 @@ pub async fn start_mesh(
     enable_garlic: bool,
     sink: StreamSink<UiEvent>,
 ) -> Result<()> {
-    // If Android recreated MainActivity inside the same process (e.g. after returning from App
-    // Settings or a config change), reuse the live MeshRuntime instead of spawning a duplicate
-    // engine or conflicting with Arti's exclusive state lock.
-    if let Some(rt) = RUNTIME.get() {
-        emit_log(
-            &rt.ui_tx,
-            "INFO",
-            "core",
-            "Re-attaching UI stream to existing MeshRuntime".into(),
-        );
-        spawn_ui_forwarder(rt.clone(), sink);
-        let _ = rt.engine.broadcast_beacon().await;
-        return Ok(());
+    let data_path = PathBuf::from(&data_dir);
+    // If Android recreated MainActivity inside the same process for the SAME profile data_dir,
+    // reuse the live MeshRuntime. If switching to a DIFFERENT profile data_dir, cleanly stop
+    // the previous runtime first and boot the newly selected profile.
+    {
+        let mut slot = runtime_slot().write().await;
+        if let Some(rt) = slot.as_ref() {
+            if rt.data_dir == data_path {
+                let existing = rt.clone();
+                drop(slot);
+                emit_log(
+                    &existing.ui_tx,
+                    "INFO",
+                    "core",
+                    "Re-attaching UI stream to existing MeshRuntime".into(),
+                );
+                spawn_ui_forwarder(existing.clone(), sink);
+                let _ = existing.engine.broadcast_beacon().await;
+                return Ok(());
+            }
+            if let Some(prev) = slot.take() {
+                prev.shutdown();
+            }
+        }
     }
 
-    let data_path = PathBuf::from(&data_dir);
     let identity = Arc::new(load_or_create_identity(&data_path)?);
+    let db = MeshDb::open(&data_path)?;
     let peer_book = Arc::new(Mutex::new(PeerBook::load(&data_path)?));
 
     let (ui_tx, _ui_rx_init) = broadcast::channel(256);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (quic_in_tx, mut quic_in_rx) = mpsc::channel::<InboundQuicPacket>(256);
     let (overlay_in_tx, mut overlay_in_rx) = mpsc::channel::<InboundOverlayPacket>(256);
 
-    // Bind dual-stack QUIC endpoint on default port 41777 (fallback to ephemeral port if occupied).
-    let quic = QuicPlane::bind_dual_stack(QUIC_PORT, quic_in_tx.clone())
+    // Bind dual-stack QUIC endpoint on saved/profile port or 41777 (fallback to ephemeral if busy).
+    let profile_meta = load_profile_metadata(&data_path);
+    let (desired_port, _) = resolve_profile_quic_port(
+        &data_path,
+        profile_meta.as_ref().map(|m| m.name.as_str()),
+        None,
+    );
+    let quic = QuicPlane::bind_dual_stack(desired_port, quic_in_tx.clone())
         .or_else(|_| QuicPlane::bind_dual_stack(0, quic_in_tx))?;
     let active_quic_port = quic.local_addr().map(|a| a.port()).unwrap_or(QUIC_PORT);
     let my_id_hex = hex_encode(&identity.node_id());
@@ -415,6 +492,7 @@ pub async fn start_mesh(
         privacy,
         active_quic_port,
     ));
+    engine.attach_db(db.clone()).await;
 
     // 1. Start native Linux BlueZ dual-role BLE adapter when running on Linux desktop.
     #[cfg(target_os = "linux")]
@@ -457,29 +535,36 @@ pub async fn start_mesh(
     let quic_eng = engine.clone();
     let quic_reg = quic.clone();
     let quic_log_tx = ui_tx.clone();
+    let mut quic_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
-        while let Some(pkt) = quic_in_rx.recv().await {
-            let mut newly_seen = false;
-            if let Ok(env) = mesh_core::wire::MeshEnvelope::decode(&pkt.raw) {
-                if mesh_core::crypto::NodeIdentity::verify_envelope(&env).is_ok() {
-                    let already_known = quic_reg.has_healthy_link(env.sender, pkt.kind).await;
-                    quic_reg
-                        .register_peer_conn(env.sender, pkt.conn.clone(), pkt.kind, pkt.remote_addr)
-                        .await;
-                    if !already_known {
-                        newly_seen = true;
+        loop {
+            tokio::select! {
+                _ = quic_shutdown.changed() => break,
+                pkt = quic_in_rx.recv() => {
+                    let Some(pkt) = pkt else { break };
+                    let mut newly_seen = false;
+                    if let Ok(env) = mesh_core::wire::MeshEnvelope::decode(&pkt.raw) {
+                        if mesh_core::crypto::NodeIdentity::verify_envelope(&env).is_ok() {
+                            let already_known = quic_reg.has_healthy_link(env.sender, pkt.kind).await;
+                            quic_reg
+                                .register_peer_conn(env.sender, pkt.conn.clone(), pkt.kind, pkt.remote_addr)
+                                .await;
+                            if !already_known {
+                                newly_seen = true;
+                            }
+                        }
+                    }
+                    if let Err(err) = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
+                        emit_log(
+                            &quic_log_tx,
+                            "WARN",
+                            "quic",
+                            format!("Rejected QUIC packet from {}: {err}", pkt.remote_addr),
+                        );
+                    } else if newly_seen {
+                        let _ = quic_eng.broadcast_beacon().await;
                     }
                 }
-            }
-            if let Err(err) = quic_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
-                emit_log(
-                    &quic_log_tx,
-                    "WARN",
-                    "quic",
-                    format!("Rejected QUIC packet from {}: {err}", pkt.remote_addr),
-                );
-            } else if newly_seen {
-                let _ = quic_eng.broadcast_beacon().await;
             }
         }
     });
@@ -487,15 +572,22 @@ pub async fn start_mesh(
     // 3. Feed inbound Tor + I2P overlay packets directly into MeshEngine.
     let ov_eng = engine.clone();
     let ov_log_tx = ui_tx.clone();
+    let mut ov_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
-        while let Some(pkt) = overlay_in_rx.recv().await {
-            if let Err(err) = ov_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
-                emit_log(
-                    &ov_log_tx,
-                    "WARN",
-                    "overlay",
-                    format!("Rejected {:?} packet: {err}", pkt.kind),
-                );
+        loop {
+            tokio::select! {
+                _ = ov_shutdown.changed() => break,
+                pkt = overlay_in_rx.recv() => {
+                    let Some(pkt) = pkt else { break };
+                    if let Err(err) = ov_eng.ingest_envelope(&pkt.raw, pkt.kind).await {
+                        emit_log(
+                            &ov_log_tx,
+                            "WARN",
+                            "overlay",
+                            format!("Rejected {:?} packet: {err}", pkt.kind),
+                        );
+                    }
+                }
             }
         }
     });
@@ -526,66 +618,74 @@ pub async fn start_mesh(
     let dial_quic = quic.clone();
     let dial_eng = engine.clone();
     let dial_log_tx = ui_tx.clone();
+    let mut dial_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         // Peers whose dial is currently in flight, so repeated discovery of the same peer
         // (mDNS + UDP multicast + broadcast every few seconds) never stacks up duplicate dials.
         let in_flight: Arc<Mutex<std::collections::HashSet<NodeId>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
-        while let Some(peer) = lan_rx.recv().await {
-            // Already linked: nothing to do and nothing worth logging.
-            if dial_quic
-                .has_healthy_link(peer.node_id, LinkKind::LanWifi)
-                .await
-            {
-                continue;
-            }
-            if !in_flight.lock().await.insert(peer.node_id) {
-                continue;
-            }
-            emit_log(
-                &dial_log_tx,
-                "INFO",
-                "lan",
-                format!("Discovered LAN peer {} at {:?}", peer.alias, peer.addrs),
-            );
-            let quic = dial_quic.clone();
-            let eng = dial_eng.clone();
-            let log_tx = dial_log_tx.clone();
-            let in_flight = in_flight.clone();
-            // One task per peer: a slow or dead address must not delay discovery of the others.
-            tokio::spawn(async move {
-                match quic
-                    .ensure_connected(peer.node_id, &peer.addrs, LinkKind::LanWifi)
-                    .await
-                {
-                    Ok(()) => {
-                        emit_log(
-                            &log_tx,
-                            "INFO",
-                            "quic",
-                            format!("Connected LAN QUIC link to {}", peer.alias),
-                        );
-                        let _ = eng.broadcast_beacon().await;
+        loop {
+            tokio::select! {
+                _ = dial_shutdown.changed() => break,
+                peer = lan_rx.recv() => {
+                    let Some(peer) = peer else { break };
+                    // Already linked: nothing to do and nothing worth logging.
+                    if dial_quic
+                        .has_healthy_link(peer.node_id, LinkKind::LanWifi)
+                        .await
+                    {
+                        continue;
                     }
-                    Err(err) => {
-                        emit_log(
-                            &log_tx,
-                            "WARN",
-                            "quic",
-                            format!(
-                                "Failed LAN QUIC connect to {} ({:?}): {err}",
-                                peer.alias, peer.addrs
-                            ),
-                        );
+                    if !in_flight.lock().await.insert(peer.node_id) {
+                        continue;
                     }
+                    emit_log(
+                        &dial_log_tx,
+                        "INFO",
+                        "lan",
+                        format!("Discovered LAN peer {} at {:?}", peer.alias, peer.addrs),
+                    );
+                    let quic = dial_quic.clone();
+                    let eng = dial_eng.clone();
+                    let log_tx = dial_log_tx.clone();
+                    let in_flight = in_flight.clone();
+                    // One task per peer: a slow or dead address must not delay discovery of the others.
+                    tokio::spawn(async move {
+                        match quic
+                            .ensure_connected(peer.node_id, &peer.addrs, LinkKind::LanWifi)
+                            .await
+                        {
+                            Ok(()) => {
+                                emit_log(
+                                    &log_tx,
+                                    "INFO",
+                                    "quic",
+                                    format!("Connected LAN QUIC link to {}", peer.alias),
+                                );
+                                let _ = eng.broadcast_beacon().await;
+                            }
+                            Err(err) => {
+                                emit_log(
+                                    &log_tx,
+                                    "WARN",
+                                    "quic",
+                                    format!(
+                                        "Failed LAN QUIC connect to {} ({:?}): {err}",
+                                        peer.alias, peer.addrs
+                                    ),
+                                );
+                            }
+                        }
+                        in_flight.lock().await.remove(&peer.node_id);
+                    });
                 }
-                in_flight.lock().await.remove(&peer.node_id);
-            });
+            }
         }
     });
 
     let runtime = Arc::new(MeshRuntime {
         data_dir: data_path,
+        db,
         engine: engine.clone(),
         quic,
         transport,
@@ -593,9 +693,10 @@ pub async fn start_mesh(
         overlay_in_tx,
         ui_tx: ui_tx.clone(),
         peer_book: peer_book.clone(),
+        shutdown_tx,
         _lan_discovery: lan_discovery,
     });
-    let _ = RUNTIME.set(runtime.clone());
+    *runtime_slot().write().await = Some(runtime.clone());
 
     // 5. Boot enabled anonymous internet overlays asynchronously so UI opens instantly.
     if enable_tor {
@@ -607,13 +708,18 @@ pub async fn start_mesh(
 
     // 6. Periodic 5-second presence + DTN inventory + PEX beacon.
     let beacon_eng = engine.clone();
+    let mut beacon_shutdown = shutdown_rx;
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         loop {
-            tick.tick().await;
-            let _ = beacon_eng.broadcast_beacon().await;
-            // Evict peers that stopped beaconing so the UI and QUIC link table stay accurate.
-            let _ = beacon_eng.prune_stale_peers().await;
+            tokio::select! {
+                _ = beacon_shutdown.changed() => break,
+                _ = tick.tick() => {
+                    let _ = beacon_eng.broadcast_beacon().await;
+                    // Evict peers that stopped beaconing so the UI and QUIC link table stay accurate.
+                    let _ = beacon_eng.prune_stale_peers().await;
+                }
+            }
         }
     });
 
@@ -626,6 +732,7 @@ pub async fn start_mesh(
 fn spawn_ui_forwarder(rt: Arc<MeshRuntime>, sink: StreamSink<UiEvent>) {
     let mut eng_rx = rt.engine.subscribe();
     let mut ui_rx = rt.ui_tx.subscribe();
+    let mut shutdown_rx = rt.shutdown_tx.subscribe();
     let book_persist = rt.peer_book.clone();
     tokio::spawn(async move {
         // Push initial state snapshot so a newly attached UI immediately sees existing peers & status.
@@ -637,6 +744,7 @@ fn spawn_ui_forwarder(rt: Arc<MeshRuntime>, sink: StreamSink<UiEvent>) {
                     link_tier: p.link_kind.as_u8(),
                     onion_address: p.overlay.onion_v3,
                     garlic_destination: p.overlay.i2p_dest,
+                    avatar_hash: p.avatar_hash,
                 }))
                 .is_err()
             {
@@ -679,6 +787,7 @@ fn spawn_ui_forwarder(rt: Arc<MeshRuntime>, sink: StreamSink<UiEvent>) {
 
         loop {
             tokio::select! {
+                _ = shutdown_rx.changed() => break,
                 ev = eng_rx.recv() => {
                     let Ok(ev) = ev else { continue };
                     let mapped = match ev {
@@ -688,9 +797,19 @@ fn spawn_ui_forwarder(rt: Arc<MeshRuntime>, sink: StreamSink<UiEvent>) {
                             link_tier: p.link_kind.as_u8(),
                             onion_address: p.overlay.onion_v3,
                             garlic_destination: p.overlay.i2p_dest,
+                            avatar_hash: p.avatar_hash,
                         }),
                         MeshEvent::PeerLost(node_id) => UiEvent::PeerLost {
                             id_hex: hex_encode(&node_id),
+                        },
+                        MeshEvent::PeerAvatarUpdated {
+                            node_id,
+                            avatar_hash,
+                            mime_type,
+                        } => UiEvent::PeerAvatarUpdated {
+                            id_hex: hex_encode(&node_id),
+                            avatar_hash,
+                            mime_type,
                         },
                         MeshEvent::MessageReceived { from, alias, channel, text, link_kind } => {
                             UiEvent::Message {
@@ -850,22 +969,22 @@ async fn reconnect_saved_overlay_peers(rt: &Arc<MeshRuntime>) {
 }
 
 pub async fn ingest_ble_chunk(bytes: Vec<u8>) -> Result<()> {
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         rt.engine.ingest_ble_fragment(&bytes).await?;
     }
     Ok(())
 }
 
 pub async fn send_broadcast(channel: String, text: String) -> Result<()> {
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         rt.engine.send_text(None, channel, text).await?;
     }
     Ok(())
 }
 
 pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()> {
-    let rt = RUNTIME
-        .get()
+    let rt = current_runtime()
+        .await
         .ok_or_else(|| anyhow!("mesh runtime not started"))?;
     let peer_id = rt
         .engine
@@ -890,8 +1009,8 @@ pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()
 
 /// Updates this node's advertised alias at runtime and broadcasts an immediate beacon.
 pub async fn set_alias(alias: String) -> Result<()> {
-    let rt = RUNTIME
-        .get()
+    let rt = current_runtime()
+        .await
         .ok_or_else(|| anyhow!("mesh runtime not started"))?;
     rt.engine.set_alias(alias.clone()).await;
     emit_log(
@@ -906,15 +1025,15 @@ pub async fn set_alias(alias: String) -> Result<()> {
 
 /// Triggers an immediate presence beacon (e.g. when returning to foreground on mobile).
 pub async fn trigger_beacon() -> Result<()> {
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         let _ = rt.engine.broadcast_beacon().await;
     }
     Ok(())
 }
 
 pub async fn request_wifi_upgrade(peer_id_hex: String) -> Result<bool> {
-    let rt = RUNTIME
-        .get()
+    let rt = current_runtime()
+        .await
         .ok_or_else(|| anyhow!("mesh runtime not started"))?;
     let peer_id = rt
         .engine
@@ -925,7 +1044,7 @@ pub async fn request_wifi_upgrade(peer_id_hex: String) -> Result<bool> {
 }
 
 pub async fn set_power_mode(mode: String) -> Result<()> {
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         let parsed = match mode.as_str() {
             "Eco" => PowerMode::Eco,
             "Boost" => PowerMode::Boost,
@@ -937,7 +1056,7 @@ pub async fn set_power_mode(mode: String) -> Result<()> {
 }
 
 pub async fn set_privacy_profile(profile: String) -> Result<()> {
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         let parsed = match profile.as_str() {
             "LocalOnly" => PrivacyProfile::LocalOnly,
             "HybridMax" => PrivacyProfile::HybridMax,
@@ -949,7 +1068,7 @@ pub async fn set_privacy_profile(profile: String) -> Result<()> {
 }
 
 pub async fn set_tor_enabled(enabled: bool) -> Result<()> {
-    let Some(rt) = RUNTIME.get() else {
+    let Some(rt) = current_runtime().await else {
         return Ok(());
     };
     let should_boot = {
@@ -964,16 +1083,16 @@ pub async fn set_tor_enabled(enabled: bool) -> Result<()> {
             false
         }
     };
-    update_privacy_from_overlays(rt).await;
+    update_privacy_from_overlays(&rt).await;
     if should_boot {
-        spawn_tor_bootstrap(rt.clone());
+        spawn_tor_bootstrap(rt);
     }
     Ok(())
 }
 
 /// Enables or disables the embedded I2P garlic routing overlay at runtime.
 pub async fn set_garlic_enabled(enabled: bool) -> Result<()> {
-    let Some(rt) = RUNTIME.get() else {
+    let Some(rt) = current_runtime().await else {
         return Ok(());
     };
     let should_boot = {
@@ -988,9 +1107,9 @@ pub async fn set_garlic_enabled(enabled: bool) -> Result<()> {
             false
         }
     };
-    update_privacy_from_overlays(rt).await;
+    update_privacy_from_overlays(&rt).await;
     if should_boot {
-        spawn_i2p_bootstrap(rt.clone());
+        spawn_i2p_bootstrap(rt);
     }
     Ok(())
 }
@@ -1014,7 +1133,7 @@ pub async fn connect_manual_peer(addr: String) -> Result<()> {
     } else {
         format!("{trimmed}:{QUIC_PORT}").parse()?
     };
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         emit_log(&rt.ui_tx, "INFO", "lan", format!("Manual dial to {sock}"));
         let temp_id = *blake3::hash(sock.to_string().as_bytes()).as_bytes();
         match rt
@@ -1047,8 +1166,8 @@ pub async fn connect_manual_peer(addr: String) -> Result<()> {
 
 /// Returns this node's shareable `aether://...` URI (Ed25519 ID + `.onion` + I2P dest).
 pub async fn get_my_invite_uri() -> Result<String> {
-    let rt = RUNTIME
-        .get()
+    let rt = current_runtime()
+        .await
         .ok_or_else(|| anyhow!("mesh runtime not started"))?;
     let node_id = rt.engine.node_id().await;
     let alias = rt.engine.alias().await;
@@ -1063,8 +1182,8 @@ pub async fn get_my_invite_uri() -> Result<String> {
 
 /// Accepts a scanned QR code or pasted `aether://...` invite, raw `.onion`, or `.b32.i2p` string.
 pub async fn add_internet_peer(uri_or_address: String) -> Result<()> {
-    let rt = RUNTIME
-        .get()
+    let rt = current_runtime()
+        .await
         .ok_or_else(|| anyhow!("mesh runtime not started"))?;
     let invite = MeshInvite::from_uri(&uri_or_address)?;
 
@@ -1092,12 +1211,145 @@ pub async fn notify_wifi_host_ready(
     passphrase: String,
     host_ip: String,
 ) -> Result<()> {
-    if let Some(rt) = RUNTIME.get() {
+    if let Some(rt) = current_runtime().await {
         if let Some(tx) = rt.transport.wifi_host_waiter.lock().await.take() {
             let _ = tx.send((ssid, passphrase, host_ip));
         }
     }
     Ok(())
+}
+
+/// Sets and broadcasts the active profile's avatar image (PNG/JPEG/WebP, auto-resized to <= 48 KiB).
+pub async fn set_own_avatar(bytes: Vec<u8>) -> Result<UiAvatar> {
+    let rt = current_runtime()
+        .await
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    let prepared = prepare_avatar_bytes(&bytes)?;
+    rt.engine.set_own_avatar(prepared.clone()).await?;
+    emit_log(
+        &rt.ui_tx,
+        "INFO",
+        "avatar",
+        format!(
+            "Updated own avatar ({}, {} bytes, sha256={}..)",
+            prepared.mime_type,
+            prepared.data.len(),
+            &prepared.avatar_hash[..12]
+        ),
+    );
+    Ok(UiAvatar {
+        avatar_hash: prepared.avatar_hash,
+        mime_type: prepared.mime_type,
+        bytes: prepared.data,
+    })
+}
+
+/// Removes the active profile's avatar and notifies connected peers.
+pub async fn clear_own_avatar() -> Result<()> {
+    let rt = current_runtime()
+        .await
+        .ok_or_else(|| anyhow!("mesh runtime not started"))?;
+    rt.engine.clear_own_avatar().await?;
+    emit_log(&rt.ui_tx, "INFO", "avatar", "Cleared own avatar".into());
+    Ok(())
+}
+
+/// Returns the active profile's stored avatar bytes + MIME type, if set.
+pub async fn get_own_avatar() -> Result<Option<UiAvatar>> {
+    let Some(rt) = current_runtime().await else {
+        return Ok(None);
+    };
+    Ok(rt.engine.own_avatar().await.map(|a| UiAvatar {
+        avatar_hash: a.avatar_hash,
+        mime_type: a.mime_type,
+        bytes: a.data,
+    }))
+}
+
+/// Returns a remote peer's cached avatar bytes + MIME type from memory or SQLite `peer_avatars`.
+pub async fn get_peer_avatar(peer_id_hex: String) -> Result<Option<UiAvatar>> {
+    let Some(rt) = current_runtime().await else {
+        return Ok(None);
+    };
+    let Some(peer_id) = hex_decode_32(peer_id_hex.trim()) else {
+        return Ok(None);
+    };
+    let av = match rt.engine.get_peer_avatar(&peer_id).await {
+        Some(a) => Some(a),
+        None => rt.db.get_peer_avatar(&peer_id)?,
+    };
+    Ok(av.map(|a| UiAvatar {
+        avatar_hash: a.avatar_hash,
+        mime_type: a.mime_type,
+        bytes: a.data,
+    }))
+}
+
+fn map_profile_summary(p: ProfileSummary, active_name: Option<&str>) -> UiProfile {
+    let is_active = if p.is_default {
+        active_name.is_none()
+    } else {
+        active_name == Some(p.name.as_str())
+    };
+    UiProfile {
+        name: p.name,
+        is_default: p.is_default,
+        is_active,
+        data_dir: p.data_dir,
+        node_id_hex: p.node_id,
+        alias: p.alias,
+        quic_port: p.quic_port,
+        has_avatar: p.has_avatar,
+        avatar_hash: p.avatar_hash,
+    }
+}
+
+/// Lists all local profiles under `base_data_dir` (including legacy default if initialized).
+pub async fn list_profiles(base_data_dir: String) -> Result<Vec<UiProfile>> {
+    let base = Path::new(&base_data_dir);
+    let active = core_get_active_profile(base);
+    let list = core_list_profiles(base)?;
+    Ok(list
+        .into_iter()
+        .map(|p| map_profile_summary(p, active.as_deref()))
+        .collect())
+}
+
+/// Creates a new isolated named profile under `<base_data_dir>/profiles/<name>/`.
+pub async fn create_profile(
+    base_data_dir: String,
+    name: String,
+    alias: Option<String>,
+    quic_port: Option<u16>,
+) -> Result<UiProfile> {
+    let base = Path::new(&base_data_dir);
+    let created = core_create_profile(base, &name, alias.as_deref(), None, quic_port)?;
+    let active = core_get_active_profile(base);
+    Ok(map_profile_summary(created, active.as_deref()))
+}
+
+/// Deletes a named profile under `<base_data_dir>/profiles/<name>/`.
+pub async fn delete_profile(base_data_dir: String, name: String) -> Result<()> {
+    let base = Path::new(&base_data_dir);
+    // If deleting the currently running profile, stop its runtime first.
+    let target_dir = base.join("profiles").join(&name);
+    if let Some(rt) = current_runtime().await {
+        if rt.data_dir == target_dir {
+            stop_mesh().await?;
+        }
+    }
+    core_delete_profile(base, &name)
+}
+
+/// Returns the persisted active named profile (or `None` when using legacy default root).
+pub async fn get_active_profile(base_data_dir: String) -> Result<Option<String>> {
+    Ok(core_get_active_profile(Path::new(&base_data_dir)))
+}
+
+/// Persists the active profile selection (pass `None` for legacy default) and returns its directory.
+pub async fn set_active_profile(base_data_dir: String, name: Option<String>) -> Result<String> {
+    let dir = core_set_active_profile(Path::new(&base_data_dir), name.as_deref())?;
+    Ok(dir.display().to_string())
 }
 
 fn now_ms() -> u64 {

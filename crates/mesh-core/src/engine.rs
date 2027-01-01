@@ -1,7 +1,8 @@
+use crate::avatar::{validate_wire_avatar, AvatarData};
 use crate::crypto::{CryptoManager, NodeIdentity};
 use crate::file_transfer::{chunk_file, CompletedFile, FileReassembler};
 use crate::lan_discovery::local_lan_quic_addrs;
-use crate::storage::MAX_OVERLAY_PEERS;
+use crate::storage::{MeshDb, MAX_OVERLAY_PEERS};
 use crate::wire::*;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -19,6 +20,8 @@ const SEEN_CACHE_CAP: usize = 8192;
 const HANDSHAKE_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
 /// Throttle responder-to-initiator rekey nudges so beacons never flood handshakes.
 const REKEY_REQUEST_COOLDOWN: Duration = Duration::from_secs(8);
+/// Throttle repeated avatar fetches per peer so periodic beacons never spam requests.
+const AVATAR_REQUEST_COOLDOWN: Duration = Duration::from_secs(10);
 /// Expire cached DTN store-and-forward bundles after 5 minutes so `queued` drains cleanly.
 const DTN_BUNDLE_TTL_MS: u64 = 5 * 60_000;
 
@@ -52,6 +55,7 @@ pub struct PeerView {
     pub caps: RadioCaps,
     pub link_kind: LinkKind,
     pub overlay: OverlayEndpoints,
+    pub avatar_hash: Option<String>,
     pub last_seen_ms: u64,
 }
 
@@ -60,6 +64,12 @@ pub enum MeshEvent {
     PeerUpdated(PeerView),
     /// A peer stopped beaconing and was evicted from the peer table.
     PeerLost(NodeId),
+    /// A peer's profile picture was fetched, validated, and stored locally.
+    PeerAvatarUpdated {
+        node_id: NodeId,
+        avatar_hash: String,
+        mime_type: String,
+    },
     MessageReceived {
         from: NodeId,
         alias: String,
@@ -133,6 +143,10 @@ struct EngineState {
     peers: HashMap<NodeId, PeerView>,
     pending_dms: HashMap<NodeId, Vec<(MeshEnvelope, LinkKind)>>,
     last_rekey_req: HashMap<NodeId, Instant>,
+    last_avatar_req: HashMap<NodeId, (String, Instant)>,
+    avatar_db: Option<MeshDb>,
+    own_avatar: Option<AvatarData>,
+    peer_avatars: HashMap<NodeId, AvatarData>,
     last_status: Option<StatusTuple>,
     reassembler: BleReassembler,
     file_reassembler: FileReassembler,
@@ -184,6 +198,10 @@ impl MeshEngine {
                 peers: HashMap::new(),
                 pending_dms: HashMap::new(),
                 last_rekey_req: HashMap::new(),
+                last_avatar_req: HashMap::new(),
+                avatar_db: None,
+                own_avatar: None,
+                peer_avatars: HashMap::new(),
                 last_status: Some((0, 0, 0, 0, 0, 0)),
                 reassembler: BleReassembler::new(),
                 file_reassembler: FileReassembler::new(),
@@ -224,6 +242,109 @@ impl MeshEngine {
         self.transport.set_power_mode(mode).await
     }
 
+    /// Attaches a persistent per-profile SQLite `MeshDb` and loads any saved own avatar.
+    pub async fn attach_db(&self, db: MeshDb) {
+        let loaded_own = db.get_own_avatar().ok().flatten();
+        let mut st = self.state.lock().await;
+        st.avatar_db = Some(db);
+        if loaded_own.is_some() {
+            st.own_avatar = loaded_own;
+        }
+    }
+
+    /// Sets this node's local profile avatar, persists to SQLite if attached, and announces
+    /// the new `avatar_hash` to connected peers immediately.
+    pub async fn set_own_avatar(&self, avatar: AvatarData) -> Result<()> {
+        {
+            let mut st = self.state.lock().await;
+            if let Some(db) = &st.avatar_db {
+                db.set_own_avatar(&avatar)?;
+            }
+            st.own_avatar = Some(avatar);
+        }
+        let _ = self.broadcast_profile_meta().await;
+        Ok(())
+    }
+
+    /// Clears this node's local profile avatar and announces removal to connected peers.
+    pub async fn clear_own_avatar(&self) -> Result<()> {
+        {
+            let mut st = self.state.lock().await;
+            if let Some(db) = &st.avatar_db {
+                db.clear_own_avatar()?;
+            }
+            st.own_avatar = None;
+        }
+        let _ = self.broadcast_profile_meta().await;
+        Ok(())
+    }
+
+    /// Reloads own avatar from the attached `MeshDb` (used when CLI updates disk while daemon runs)
+    /// and announces the updated hash to connected peers.
+    pub async fn reload_own_avatar(&self) -> Result<Option<String>> {
+        let hash = {
+            let mut st = self.state.lock().await;
+            let loaded = st
+                .avatar_db
+                .as_ref()
+                .and_then(|db| db.get_own_avatar().ok().flatten());
+            let hash = loaded.as_ref().map(|a| a.avatar_hash.clone());
+            st.own_avatar = loaded;
+            hash
+        };
+        let _ = self.broadcast_profile_meta().await;
+        Ok(hash)
+    }
+
+    pub async fn own_avatar(&self) -> Option<AvatarData> {
+        self.state.lock().await.own_avatar.clone()
+    }
+
+    pub async fn own_avatar_hash(&self) -> Option<String> {
+        self.state
+            .lock()
+            .await
+            .own_avatar
+            .as_ref()
+            .map(|a| a.avatar_hash.clone())
+    }
+
+    /// Returns cached avatar bytes + MIME type for a remote peer (memory cache or SQLite).
+    pub async fn get_peer_avatar(&self, peer: &NodeId) -> Option<AvatarData> {
+        let mut st = self.state.lock().await;
+        if let Some(av) = st.peer_avatars.get(peer) {
+            return Some(av.clone());
+        }
+        if let Some(db) = &st.avatar_db {
+            if let Ok(Some(av)) = db.get_peer_avatar(peer) {
+                st.peer_avatars.insert(*peer, av.clone());
+                return Some(av);
+            }
+        }
+        None
+    }
+
+    /// Announces this node's optional `avatar_hash` over QUIC and enabled anonymous overlays.
+    pub async fn broadcast_profile_meta(&self) -> Result<()> {
+        let (avatar_hash, privacy_profile) = {
+            let st = self.state.lock().await;
+            (
+                st.own_avatar.as_ref().map(|a| a.avatar_hash.clone()),
+                st.privacy_profile,
+            )
+        };
+        let raw = self
+            .encode_signed(None, Payload::ProfileMeta { avatar_hash }, 1, false)
+            .await?;
+        self.transport
+            .broadcast_quic_envelope(raw.clone(), None)
+            .await;
+        if privacy_profile != PrivacyProfile::LocalOnly {
+            self.transport.broadcast_overlay_envelope(raw, None).await;
+        }
+        Ok(())
+    }
+
     /// Evicts peers that stopped beaconing (see `LOCAL_PEER_TTL_MS` / `OVERLAY_PEER_TTL_MS`),
     /// drops their cached transport links, and notifies subscribers. Call once per beacon tick.
     /// Returns the evicted node ids.
@@ -259,6 +380,7 @@ impl MeshEngine {
                 // or decrypt_from failure automatically resets and rekeys.
                 st.pending_dms.remove(id);
                 st.last_rekey_req.remove(id);
+                st.last_avatar_req.remove(id);
             }
             let maybe_status = compute_status_if_changed(&mut st);
             (lost, maybe_status)
@@ -493,12 +615,25 @@ impl MeshEngine {
                         }
                         None => true,
                     };
+                    let prev_avatar_hash = prev
+                        .and_then(|p| p.avatar_hash.clone())
+                        .or_else(|| {
+                            st.peer_avatars
+                                .get(&env.sender)
+                                .map(|a| a.avatar_hash.clone())
+                        })
+                        .or_else(|| {
+                            st.avatar_db
+                                .as_ref()
+                                .and_then(|db| db.get_peer_avatar_hash(&env.sender).ok().flatten())
+                        });
                     let view = PeerView {
                         node_id: env.sender,
                         alias: alias.clone(),
                         caps: *caps,
                         link_kind: merged_link,
                         overlay: merged_overlay,
+                        avatar_hash: prev_avatar_hash,
                         last_seen_ms: now_ms(),
                     };
                     st.peers.insert(env.sender, view.clone());
@@ -948,6 +1083,137 @@ impl MeshEngine {
                     .join_wifi_peer(*mode, ssid, passphrase, host_ip, *quic_port)
                     .await?;
             }
+
+            Payload::ProfileMeta { avatar_hash } => {
+                let normalized_hash = avatar_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let (updated_view, fetch_hash) = {
+                    let mut st = self.state.lock().await;
+                    if env.sender == st.crypto.identity.node_id() {
+                        return Ok(());
+                    }
+                    let mut updated_view = None;
+                    if let Some(peer) = st.peers.get_mut(&env.sender) {
+                        if peer.avatar_hash != normalized_hash {
+                            peer.avatar_hash = normalized_hash.clone();
+                            updated_view = Some(peer.clone());
+                        }
+                    }
+
+                    let fetch_hash = match normalized_hash {
+                        Some(ref hash) => {
+                            let have_in_mem = st
+                                .peer_avatars
+                                .get(&env.sender)
+                                .is_some_and(|a| a.avatar_hash.eq_ignore_ascii_case(hash));
+                            let have_in_db = if have_in_mem {
+                                true
+                            } else {
+                                st.avatar_db
+                                    .as_ref()
+                                    .and_then(|db| db.has_peer_avatar_hash(&env.sender, hash).ok())
+                                    .unwrap_or(false)
+                            };
+                            if have_in_mem || have_in_db {
+                                None
+                            } else {
+                                let throttled = st.last_avatar_req.get(&env.sender).is_some_and(
+                                    |(last_h, at)| {
+                                        last_h == hash && at.elapsed() < AVATAR_REQUEST_COOLDOWN
+                                    },
+                                );
+                                if throttled {
+                                    None
+                                } else {
+                                    st.last_avatar_req
+                                        .insert(env.sender, (hash.clone(), Instant::now()));
+                                    Some(hash.clone())
+                                }
+                            }
+                        }
+                        None => {
+                            st.peer_avatars.remove(&env.sender);
+                            st.last_avatar_req.remove(&env.sender);
+                            None
+                        }
+                    };
+                    (updated_view, fetch_hash)
+                };
+
+                if let Some(view) = updated_view {
+                    let _ = self.events_tx.send(MeshEvent::PeerUpdated(view));
+                }
+                if let Some(hash) = fetch_hash {
+                    let _ = self
+                        .send_unicast_fast_plane(
+                            env.sender,
+                            Payload::AvatarRequest { avatar_hash: hash },
+                        )
+                        .await;
+                }
+            }
+
+            Payload::AvatarRequest { avatar_hash } => {
+                let maybe_own = {
+                    let st = self.state.lock().await;
+                    st.own_avatar.as_ref().and_then(|own| {
+                        if avatar_hash.is_empty()
+                            || own.avatar_hash.eq_ignore_ascii_case(avatar_hash)
+                        {
+                            Some(own.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(own) = maybe_own {
+                    let _ = self
+                        .send_unicast_fast_plane(
+                            env.sender,
+                            Payload::AvatarResponse {
+                                avatar_hash: own.avatar_hash,
+                                mime_type: own.mime_type,
+                                data: own.data,
+                            },
+                        )
+                        .await;
+                }
+            }
+
+            Payload::AvatarResponse {
+                avatar_hash,
+                mime_type,
+                data,
+            } => {
+                let validated = validate_wire_avatar(mime_type, data, Some(avatar_hash))?;
+                let updated_view = {
+                    let mut st = self.state.lock().await;
+                    if let Some(db) = &st.avatar_db {
+                        let _ = db.upsert_peer_avatar(&env.sender, &validated);
+                    }
+                    st.peer_avatars.insert(env.sender, validated.clone());
+                    st.last_avatar_req.remove(&env.sender);
+                    st.peers.get_mut(&env.sender).and_then(|peer| {
+                        if peer.avatar_hash.as_deref() != Some(validated.avatar_hash.as_str()) {
+                            peer.avatar_hash = Some(validated.avatar_hash.clone());
+                            Some(peer.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(view) = updated_view {
+                    let _ = self.events_tx.send(MeshEvent::PeerUpdated(view));
+                }
+                let _ = self.events_tx.send(MeshEvent::PeerAvatarUpdated {
+                    node_id: env.sender,
+                    avatar_hash: validated.avatar_hash,
+                    mime_type: validated.mime_type,
+                });
+            }
         }
         Ok(())
     }
@@ -1073,6 +1339,29 @@ impl MeshEngine {
                 .await;
         }
 
+        // 3. If this profile has an avatar configured, advertise its SHA-256 hash over QUIC/overlay
+        // via a backwards-compatible `ProfileMeta` envelope (old peers ignore it cleanly).
+        if self.own_avatar_hash().await.is_some() {
+            let _ = self.broadcast_profile_meta().await;
+        }
+
+        Ok(())
+    }
+
+    async fn send_unicast_fast_plane(&self, peer: NodeId, payload: Payload) -> Result<()> {
+        let privacy_profile = self.state.lock().await.privacy_profile;
+        let raw = self.encode_signed(Some(peer), payload, 1, false).await?;
+        if self
+            .transport
+            .send_quic_envelope(peer, raw.clone())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if privacy_profile != PrivacyProfile::LocalOnly {
+            let _ = self.transport.send_overlay_envelope(peer, raw).await;
+        }
         Ok(())
     }
 

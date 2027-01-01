@@ -56,7 +56,19 @@ pub fn local_lan_quic_addrs(quic_port: u16) -> Vec<SocketAddr> {
 /// 2. UDP Multicast (`239.255.77.77:41778`) across all active non-loopback IPv4 interfaces.
 /// 3. Directed Subnet Broadcast (`<iface-bcast>:41778`) for routers/extenders that drop multicast.
 pub struct LanDiscovery {
-    _mdns: Option<ServiceDaemon>,
+    mdns: Option<ServiceDaemon>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for LanDiscovery {
+    fn drop(&mut self) {
+        for handle in &self.tasks {
+            handle.abort();
+        }
+        if let Some(mdns) = self.mdns.take() {
+            let _ = mdns.shutdown();
+        }
+    }
 }
 
 impl LanDiscovery {
@@ -68,6 +80,7 @@ impl LanDiscovery {
     ) -> Result<Self> {
         let my_id = identity.node_id();
         let my_id_hex = hex_encode(&my_id);
+        let mut tasks = Vec::new();
 
         // Channel A: mDNS / DNS-SD (_aethermesh._udp.local.)
         let mdns = match ServiceDaemon::new() {
@@ -87,7 +100,7 @@ impl LanDiscovery {
 
                 if let Ok(rx) = daemon.browse(MDNS_SERVICE_TYPE) {
                     let tx = discovered_tx.clone();
-                    tokio::spawn(async move {
+                    let h = tokio::spawn(async move {
                         while let Ok(event) = rx.recv_async().await {
                             if let ServiceEvent::ServiceResolved(info) = event {
                                 let Some(id_hex) = info.get_property_val_str("id") else {
@@ -134,6 +147,7 @@ impl LanDiscovery {
                             }
                         }
                     });
+                    tasks.push(h.abort_handle());
                 }
                 Some(daemon)
             }
@@ -147,7 +161,7 @@ impl LanDiscovery {
             // Receiver task
             let rx_sock = udp.clone();
             let tx_peer = discovered_tx.clone();
-            tokio::spawn(async move {
+            let rx_task = tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 while let Ok((n, src)) = rx_sock.recv_from(&mut buf).await {
                     let Ok(pkt) = postcard::from_bytes::<LanBeaconPacket>(&buf[..n]) else {
@@ -156,20 +170,30 @@ impl LanDiscovery {
                     if pkt.node_id == my_id || !verify_lan_beacon(&pkt) {
                         continue;
                     }
-                    let quic_addr = SocketAddr::new(src.ip(), pkt.quic_port);
+                    let mut addrs = vec![SocketAddr::new(src.ip(), pkt.quic_port)];
+                    // If the peer is another profile co-located on this same host, also offer
+                    // localhost fallback in case a host firewall filters hairpin traffic on LAN IP.
+                    if is_local_ip(src.ip()) {
+                        let loopback =
+                            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), pkt.quic_port);
+                        if !addrs.contains(&loopback) {
+                            addrs.push(loopback);
+                        }
+                    }
                     let _ = tx_peer
                         .send(DiscoveredLanPeer {
                             node_id: pkt.node_id,
                             alias: pkt.alias,
-                            addrs: vec![quic_addr],
+                            addrs,
                         })
                         .await;
                 }
             });
+            tasks.push(rx_task.abort_handle());
 
             // Periodic announcer task (re-enumerates local interfaces on every tick)
             let tx_sock = udp.clone();
-            tokio::spawn(async move {
+            let tx_task = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(4));
                 loop {
                     tick.tick().await;
@@ -200,10 +224,20 @@ impl LanDiscovery {
                     }
                 }
             });
+            tasks.push(tx_task.abort_handle());
         }
 
-        Ok(Self { _mdns: mdns })
+        Ok(Self { mdns, tasks })
     }
+}
+
+fn is_local_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    if_addrs::get_if_addrs()
+        .map(|ifaces| ifaces.into_iter().any(|i| i.ip() == ip))
+        .unwrap_or(false)
 }
 
 fn build_lan_udp_socket() -> Result<UdpSocket> {
@@ -212,6 +246,7 @@ fn build_lan_udp_socket() -> Result<UdpSocket> {
     #[cfg(unix)]
     sock.set_reuse_port(true)?;
     sock.set_broadcast(true)?;
+    let _ = sock.set_multicast_loop_v4(true);
     sock.set_nonblocking(true)?;
     sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT).into())?;
 
@@ -229,6 +264,7 @@ fn build_lan_udp_socket() -> Result<UdpSocket> {
     }
     if !joined {
         let _ = sock.join_multicast_v4(&LAN_MULTICAST_V4, &Ipv4Addr::UNSPECIFIED);
+        let _ = sock.join_multicast_v4(&LAN_MULTICAST_V4, &Ipv4Addr::LOCALHOST);
     }
 
     let std_udp: std::net::UdpSocket = sock.into();

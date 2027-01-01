@@ -262,6 +262,20 @@ pub enum Payload {
         total_chunks: u32,
         data: Vec<u8>,
     },
+    /// Backwards-compatible profile metadata announcement (appended variant so legacy peers
+    /// continue decoding `Beacon` unchanged).
+    ProfileMeta {
+        #[serde(default)]
+        avatar_hash: Option<String>,
+    },
+    /// Unicast request asking a peer for its current avatar bytes matching `avatar_hash`.
+    AvatarRequest { avatar_hash: String },
+    /// Unicast response carrying validated avatar image bytes (<= 64 KiB).
+    AvatarResponse {
+        avatar_hash: String,
+        mime_type: String,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -120,6 +120,11 @@ impl QuicPlane {
         Ok(self.endpoint.local_addr()?)
     }
 
+    /// Gracefully closes the QUIC endpoint and releases its UDP socket.
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"shutdown");
+    }
+
     /// Connects to a peer discovered via mDNS, UDP multicast/broadcast, PEX, P2P Wi-Fi, or manual IP.
     /// Avoids duplicate connections if a healthy link of equal or higher priority already exists.
     pub async fn ensure_connected(

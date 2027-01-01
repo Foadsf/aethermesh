@@ -1,11 +1,13 @@
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
+use mesh_core::avatar::{prepare_avatar_from_file, AvatarData};
 use mesh_core::crypto::NodeIdentity;
 use mesh_core::engine::{MeshEngine, MeshEvent, PowerMode, PrivacyProfile, TransportBackend};
 use mesh_core::lan_discovery::{local_lan_quic_addrs, LanDiscovery};
 use mesh_core::overlay::InboundOverlayPacket;
+use mesh_core::profile::resolve_profile_quic_port;
 use mesh_core::quic_plane::{InboundQuicPacket, QuicPlane};
-use mesh_core::storage::{load_or_create_identity, PeerBook, MAX_OVERLAY_PEERS};
+use mesh_core::storage::{load_or_create_identity, MeshDb, PeerBook, MAX_OVERLAY_PEERS};
 use mesh_core::wire::{
     fragment_for_ble, hex_encode, LinkKind, MeshEnvelope, MeshInvite, NodeId, OverlayEndpoints,
     RadioCaps, WifiLinkMode, QUIC_PORT,
@@ -27,8 +29,10 @@ use mesh_core::tor_overlay::TorOverlay;
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     pub data_dir: PathBuf,
+    pub profile: Option<String>,
     pub alias: Option<String>,
-    pub quic_port: u16,
+    pub avatar_path: Option<PathBuf>,
+    pub quic_port: Option<u16>,
     pub enable_tor: bool,
     pub enable_i2p: bool,
     pub enable_ble: bool,
@@ -53,6 +57,15 @@ pub enum CliEvent {
         link_tier: u8,
         onion_address: Option<String>,
         garlic_destination: Option<String>,
+        #[serde(default)]
+        has_avatar: bool,
+        #[serde(default)]
+        avatar_hash: Option<String>,
+    },
+    PeerAvatarUpdated {
+        id: String,
+        avatar_hash: String,
+        mime_type: String,
     },
     PeerLost {
         id: String,
@@ -86,16 +99,26 @@ pub struct PeerInfo {
     pub noise_ready: bool,
     pub onion_address: Option<String>,
     pub garlic_destination: Option<String>,
+    #[serde(default)]
+    pub has_avatar: bool,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub node_id: String,
     pub alias: String,
+    #[serde(default)]
+    pub profile: Option<String>,
     pub data_dir: String,
     pub quic_port: u16,
     pub lan_addrs: Vec<String>,
     pub invite_uri: String,
+    #[serde(default)]
+    pub has_avatar: bool,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
     pub peers: usize,
     pub lan_links: usize,
     pub direct_wifi_links: usize,
@@ -276,7 +299,9 @@ impl TransportBackend for CliTransport {
 
 pub struct CliNode {
     data_dir: PathBuf,
+    profile: Option<String>,
     quic_port: u16,
+    db: MeshDb,
     engine: Arc<MeshEngine>,
     quic: Arc<QuicPlane>,
     transport: Arc<CliTransport>,
@@ -291,21 +316,34 @@ impl CliNode {
     pub async fn start(cfg: NodeConfig) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.data_dir)?;
         let identity = Arc::new(load_or_create_identity(&cfg.data_dir)?);
+        let db = MeshDb::open(&cfg.data_dir)?;
+        if let Some(av_path) = cfg.avatar_path.as_deref() {
+            let av = prepare_avatar_from_file(av_path)?;
+            db.set_own_avatar(&av)?;
+            info!(
+                avatar_hash = %&av.avatar_hash[..12],
+                bytes = av.data.len(),
+                mime = %av.mime_type,
+                "Loaded profile avatar on startup"
+            );
+        }
         let peer_book = Arc::new(Mutex::new(PeerBook::load(&cfg.data_dir)?));
-        let alias = resolve_alias(&cfg.data_dir, cfg.alias.as_deref());
+        let alias = resolve_alias(&cfg.data_dir, cfg.alias.as_deref(), cfg.profile.as_deref());
 
         let (events_tx, _) = broadcast::channel(512);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (quic_in_tx, mut quic_in_rx) = mpsc::channel::<InboundQuicPacket>(256);
         let (overlay_in_tx, mut overlay_in_rx) = mpsc::channel::<InboundOverlayPacket>(256);
 
-        let quic = match QuicPlane::bind_dual_stack(cfg.quic_port, quic_in_tx.clone()) {
+        let (desired_port, explicit_port) =
+            resolve_profile_quic_port(&cfg.data_dir, cfg.profile.as_deref(), cfg.quic_port);
+        let quic = match QuicPlane::bind_dual_stack(desired_port, quic_in_tx.clone()) {
             Ok(q) => q,
-            Err(err) if cfg.quic_port == QUIC_PORT => {
+            Err(err) if !explicit_port || desired_port == QUIC_PORT => {
                 warn!(
-                    port = QUIC_PORT,
+                    port = desired_port,
                     error = %err,
-                    "Default QUIC port busy; binding ephemeral port"
+                    "QUIC port busy; binding ephemeral port"
                 );
                 QuicPlane::bind_dual_stack(0, quic_in_tx)?
             }
@@ -369,6 +407,7 @@ impl CliNode {
             privacy,
             active_quic_port,
         ));
+        engine.attach_db(db.clone()).await;
 
         // Optional BlueZ BLE on Linux
         #[cfg(all(target_os = "linux", feature = "ble"))]
@@ -558,6 +597,25 @@ impl CliNode {
                                     link_tier: p.link_kind.as_u8(),
                                     onion_address: p.overlay.onion_v3,
                                     garlic_destination: p.overlay.i2p_dest,
+                                    has_avatar: p.avatar_hash.is_some(),
+                                    avatar_hash: p.avatar_hash,
+                                }
+                            }
+                            MeshEvent::PeerAvatarUpdated {
+                                node_id,
+                                avatar_hash,
+                                mime_type,
+                            } => {
+                                info!(
+                                    peer_id = %&hex_encode(&node_id)[..12],
+                                    avatar_hash = %&avatar_hash[..avatar_hash.len().min(12)],
+                                    mime = %mime_type,
+                                    "Peer avatar synced"
+                                );
+                                CliEvent::PeerAvatarUpdated {
+                                    id: hex_encode(&node_id),
+                                    avatar_hash,
+                                    mime_type,
                                 }
                             }
                             MeshEvent::PeerLost(id) => {
@@ -612,7 +670,9 @@ impl CliNode {
 
         let node = Arc::new(Self {
             data_dir: cfg.data_dir,
+            profile: cfg.profile,
             quic_port: active_quic_port,
+            db,
             engine,
             quic,
             transport,
@@ -646,6 +706,29 @@ impl CliNode {
 
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.quic.close();
+    }
+
+    pub async fn reload_avatar(&self) -> Result<Option<String>> {
+        self.engine.reload_own_avatar().await
+    }
+
+    pub async fn get_own_avatar(&self) -> Option<AvatarData> {
+        self.engine.own_avatar().await
+    }
+
+    pub async fn get_peer_avatar(&self, peer_query: &str) -> Result<Option<AvatarData>> {
+        let peer_id = if let Some(id) = self.engine.resolve_peer(peer_query).await {
+            id
+        } else if let Some(id) = mesh_core::wire::hex_decode_32(peer_query.trim()) {
+            id
+        } else {
+            bail!("unknown peer '{peer_query}'");
+        };
+        if let Some(av) = self.engine.get_peer_avatar(&peer_id).await {
+            return Ok(Some(av));
+        }
+        self.db.get_peer_avatar(&peer_id)
     }
 
     pub async fn connect_peer(&self, target: &str) -> Result<String> {
@@ -746,6 +829,11 @@ impl CliNode {
         let mut out = Vec::with_capacity(views.len());
         for p in views {
             let noise_ready = self.engine.has_noise_session(&p.node_id).await;
+            let cached_hash = if p.avatar_hash.is_some() {
+                p.avatar_hash
+            } else {
+                self.db.get_peer_avatar_hash(&p.node_id).ok().flatten()
+            };
             out.push(PeerInfo {
                 id: hex_encode(&p.node_id),
                 alias: p.alias,
@@ -753,6 +841,8 @@ impl CliNode {
                 noise_ready,
                 onion_address: p.overlay.onion_v3,
                 garlic_destination: p.overlay.i2p_dest,
+                has_avatar: cached_hash.is_some(),
+                avatar_hash: cached_hash,
             });
         }
         out
@@ -789,14 +879,18 @@ impl CliNode {
             .map(|a| a.to_string())
             .collect();
         let invite_uri = self.invite_uri().await;
+        let avatar_hash = self.engine.own_avatar_hash().await;
 
         NodeStatus {
             node_id,
             alias,
+            profile: self.profile.clone(),
             data_dir: self.data_dir.display().to_string(),
             quic_port: self.quic_port,
             lan_addrs,
             invite_uri,
+            has_avatar: avatar_hash.is_some(),
+            avatar_hash,
             peers,
             lan_links,
             direct_wifi_links,
@@ -930,7 +1024,11 @@ async fn reconnect_saved_overlay_peers(node: &Arc<CliNode>) {
     }
 }
 
-fn resolve_alias(data_dir: &std::path::Path, explicit: Option<&str>) -> String {
+fn resolve_alias(
+    data_dir: &std::path::Path,
+    explicit: Option<&str>,
+    profile_name: Option<&str>,
+) -> String {
     let file = data_dir.join("alias.txt");
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = std::fs::write(&file, name);
@@ -941,6 +1039,10 @@ fn resolve_alias(data_dir: &std::path::Path, explicit: Option<&str>) -> String {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
+    }
+    if let Some(prof) = profile_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = std::fs::write(&file, prof);
+        return prof.to_string();
     }
     let host = std::env::var("HOSTNAME")
         .ok()

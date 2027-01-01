@@ -24,6 +24,10 @@ pub enum IpcRequest {
     Listen {
         include_events: bool,
     },
+    ReloadAvatar,
+    GetAvatar {
+        peer: Option<String>,
+    },
     Stop,
 }
 
@@ -147,6 +151,35 @@ async fn handle_client(
         IpcRequest::Send { to, channel, text } => {
             let resp = match node.send_message(to.as_deref(), &channel, &text).await {
                 Ok(res) => IpcResponse::ok_val(&res),
+                Err(err) => IpcResponse::err(err.to_string()),
+            };
+            write_json_line(&mut writer, &resp).await?;
+        }
+        IpcRequest::ReloadAvatar => {
+            let resp = match node.reload_avatar().await {
+                Ok(hash) => IpcResponse::ok_val(&serde_json::json!({
+                    "has_avatar": hash.is_some(),
+                    "avatar_hash": hash,
+                })),
+                Err(err) => IpcResponse::err(err.to_string()),
+            };
+            write_json_line(&mut writer, &resp).await?;
+        }
+        IpcRequest::GetAvatar { peer } => {
+            let res = match peer.as_deref() {
+                Some(q) => node.get_peer_avatar(q).await,
+                None => Ok(node.get_own_avatar().await),
+            };
+            let resp = match res {
+                Ok(Some(av)) => IpcResponse::ok_val(&serde_json::json!({
+                    "has_avatar": true,
+                    "avatar_hash": av.avatar_hash,
+                    "mime_type": av.mime_type,
+                    "bytes": av.data.len(),
+                })),
+                Ok(None) => IpcResponse::ok_val(&serde_json::json!({
+                    "has_avatar": false,
+                })),
                 Err(err) => IpcResponse::err(err.to_string()),
             };
             write_json_line(&mut writer, &resp).await?;

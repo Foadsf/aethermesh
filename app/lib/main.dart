@@ -183,6 +183,43 @@ AndroidPermissionOutcome resolveAndroidPermissionOutcome({
   );
 }
 
+/// Maps a seed string (peer id, alias, or profile name) to a stable, legible accent color.
+Color avatarColorForSeed(String seed) {
+  const palette = <Color>[
+    Color(0xFF0D9488), // teal
+    Color(0xFF0284C7), // sky
+    Color(0xFF7C3AED), // violet
+    Color(0xFFD97706), // amber
+    Color(0xFFDB2777), // rose
+    Color(0xFF059669), // emerald
+    Color(0xFF4F46E5), // indigo
+    Color(0xFFEA580C), // orange
+  ];
+  var hash = 2166136261;
+  for (final code in seed.codeUnits) {
+    hash ^= code;
+    hash = (hash * 16777619) & 0x7fffffff;
+  }
+  return palette[hash % palette.length];
+}
+
+/// Computes 1-2 uppercase initials for an avatar fallback badge.
+String avatarInitials(String label) {
+  final trimmed = label.trim();
+  if (trimmed.isEmpty) return '?';
+  final parts =
+      trimmed.split(RegExp(r'[\s_\-]+')).where((p) => p.isNotEmpty).toList();
+  if (parts.length >= 2) {
+    return '${parts[0][0]}${parts[1][0]}'.toUpperCase();
+  }
+  final clean = parts.isNotEmpty ? parts[0] : trimmed;
+  return clean.substring(0, math.min(2, clean.length)).toUpperCase();
+}
+
+/// Validates a local profile slug (`[a-zA-Z0-9_-]{1,48}`).
+bool isValidProfileSlug(String slug) =>
+    RegExp(r'^[a-zA-Z0-9_-]{1,48}$').hasMatch(slug);
+
 /// Normalizes incoming message channels so Noise-XX direct messages ALWAYS route into the
 /// sender's DM conversation thread (`fromIdHex`), even if a peer sends our own NodeId or `'dm'`.
 String resolveIncomingMessageChannel({
@@ -271,6 +308,7 @@ class AetherMeshApp extends StatelessWidget {
 
 class _ChatItem {
   final String from;
+  final String? senderIdHex;
   final String channel;
   final String text;
   final int linkTier;
@@ -279,6 +317,7 @@ class _ChatItem {
 
   const _ChatItem({
     required this.from,
+    this.senderIdHex,
     required this.channel,
     required this.text,
     required this.linkTier,
@@ -300,6 +339,7 @@ class _MeshShellState extends State<MeshShell>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const _radioMethod = MethodChannel('dev.aethermesh/radio');
   static const _radioEvents = EventChannel('dev.aethermesh/radio_events');
+  static const _mediaMethod = MethodChannel('dev.aethermesh/media');
   static const _maxLogs = 1000;
 
   final _msgController = TextEditingController();
@@ -308,6 +348,8 @@ class _MeshShellState extends State<MeshShell>
   final _messages = <_ChatItem>[];
   final _peers = <String, UiPeer>{};
   final _unreadCounts = <String, int>{};
+  final _avatarCache = <String, MemoryImage>{};
+  final _peerAvatarHashes = <String, String>{};
   final _logs = <_LogEntry>[];
   final _logVersion = ValueNotifier<int>(0);
 
@@ -326,7 +368,12 @@ class _MeshShellState extends State<MeshShell>
   String _powerMode = 'Balanced';
   String _myAlias = '';
   String? _myNodeIdHex;
+  String? _baseDataDir;
   String? _dataDir;
+  String? _activeProfileName;
+  String? _ownAvatarHash;
+  MemoryImage? _ownAvatarImage;
+  List<UiProfile> _profiles = const [];
   String? _activePeerId; // null = Nearby Mesh (mesh-wide room)
   String? _statusToast;
   bool _needsRadioPermissions = false;
@@ -740,16 +787,49 @@ class _MeshShellState extends State<MeshShell>
       }
     }
 
-    final dataDir = await _resolveDataDir();
-    _dataDir = dataDir;
-    final alias = _loadOrCreateAlias(dataDir);
-    if (alias != _myAlias && mounted) {
-      setState(() => _myAlias = alias);
+    final baseDataDir = await _resolveDataDir();
+    _baseDataDir = baseDataDir;
+    String? activeProfile;
+    try {
+      activeProfile = await getActiveProfile(baseDataDir: baseDataDir);
+    } catch (e) {
+      _addLog('WARN', 'profile', 'Could not read active profile: $e');
     }
-    _addLog('INFO', 'core', 'Starting Rust MeshEngine (dataDir=$dataDir)');
+    final profileDir = activeProfile == null
+        ? baseDataDir
+        : '$baseDataDir/profiles/$activeProfile';
+    await _startMeshForProfile(
+      profileName: activeProfile,
+      profileDataDir: profileDir,
+    );
+    unawaited(_refreshProfiles());
+  }
+
+  Future<void> _startMeshForProfile({
+    required String? profileName,
+    required String profileDataDir,
+  }) async {
+    final dir = Directory(profileDataDir);
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+    _activeProfileName = profileName;
+    _dataDir = profileDataDir;
+    final alias = _loadOrCreateAlias(profileDataDir);
+    if (mounted) {
+      setState(() => _myAlias = alias);
+    } else {
+      _myAlias = alias;
+    }
+    _addLog(
+      'INFO',
+      'core',
+      'Starting Rust MeshEngine (profile=${profileName ?? "default"}, dataDir=$profileDataDir)',
+    );
+    await _meshSub?.cancel();
     _meshSub = startMesh(
       alias: _myAlias,
-      dataDir: dataDir,
+      dataDir: profileDataDir,
       wifiAware: Platform.isAndroid || Platform.isIOS,
       wifiDirectGo:
           Platform.isAndroid || Platform.isWindows || Platform.isLinux,
@@ -764,7 +844,20 @@ class _MeshShellState extends State<MeshShell>
             'mesh',
             'Peer updated: ${field0.alias} (tier=${field0.linkTier})',
           );
-          setState(() => _peers[field0.idHex] = field0);
+          final avHash = field0.avatarHash;
+          setState(() {
+            _peers[field0.idHex] = field0;
+            if (avHash != null && avHash.isNotEmpty) {
+              _peerAvatarHashes[field0.idHex] = avHash;
+            } else {
+              _peerAvatarHashes.remove(field0.idHex);
+            }
+          });
+          if (avHash != null &&
+              avHash.isNotEmpty &&
+              !_avatarCache.containsKey(avHash)) {
+            unawaited(_fetchPeerAvatar(field0.idHex, avHash));
+          }
         case UiEvent_PeerLost(:final idHex):
           final gone = _peers[idHex];
           _addLog(
@@ -773,6 +866,20 @@ class _MeshShellState extends State<MeshShell>
             'Peer lost: ${gone?.alias ?? idHex.substring(0, 8)}',
           );
           setState(() => _peers.remove(idHex));
+        case UiEvent_PeerAvatarUpdated(
+            :final idHex,
+            :final avatarHash,
+            :final mimeType,
+          ):
+          _addLog(
+            'INFO',
+            'avatar',
+            'Peer avatar synced: ${idHex.substring(0, math.min(12, idHex.length))} ($mimeType)',
+          );
+          if (mounted) {
+            setState(() => _peerAvatarHashes[idHex] = avatarHash);
+          }
+          unawaited(_fetchPeerAvatar(idHex, avatarHash));
         case UiEvent_Message(
             :final fromAlias,
             :final fromIdHex,
@@ -799,6 +906,7 @@ class _MeshShellState extends State<MeshShell>
             _messages.add(
               _ChatItem(
                 from: fromAlias,
+                senderIdHex: fromIdHex,
                 channel: routedChannel,
                 text: text,
                 linkTier: linkTier,
@@ -919,6 +1027,7 @@ class _MeshShellState extends State<MeshShell>
       }
     });
     unawaited(_refreshOwnNodeId());
+    unawaited(_refreshOwnAvatar());
   }
 
   Future<void> _refreshOwnNodeId() async {
@@ -926,9 +1035,691 @@ class _MeshShellState extends State<MeshShell>
       final uri = await getMyInviteUri();
       final match = RegExp(r'^aether://([0-9a-fA-F]{64})').firstMatch(uri);
       if (match != null) {
-        _myNodeIdHex = match.group(1)!.toLowerCase();
+        if (mounted) {
+          setState(() => _myNodeIdHex = match.group(1)!.toLowerCase());
+        } else {
+          _myNodeIdHex = match.group(1)!.toLowerCase();
+        }
       }
     } catch (_) {}
+  }
+
+  Future<void> _refreshOwnAvatar() async {
+    if (!widget.autoBoot) return;
+    try {
+      final av = await getOwnAvatar();
+      if (!mounted) return;
+      if (av == null || av.bytes.isEmpty) {
+        setState(() {
+          _ownAvatarHash = null;
+          _ownAvatarImage = null;
+        });
+      } else {
+        final img = _avatarCache.putIfAbsent(
+          av.avatarHash,
+          () => MemoryImage(av.bytes),
+        );
+        setState(() {
+          _ownAvatarHash = av.avatarHash;
+          _ownAvatarImage = img;
+        });
+      }
+    } catch (e) {
+      _addLog('WARN', 'avatar', 'getOwnAvatar failed: $e');
+    }
+  }
+
+  Future<void> _fetchPeerAvatar(String peerIdHex, String expectedHash) async {
+    if (!widget.autoBoot) return;
+    try {
+      final av = await getPeerAvatar(peerIdHex: peerIdHex);
+      if (av == null || av.bytes.isEmpty) return;
+      final img = _avatarCache.putIfAbsent(
+        av.avatarHash,
+        () => MemoryImage(av.bytes),
+      );
+      if (expectedHash.isNotEmpty && expectedHash != av.avatarHash) {
+        _avatarCache[expectedHash] = img;
+      }
+      if (mounted) {
+        setState(() {
+          _peerAvatarHashes[peerIdHex] = av.avatarHash;
+        });
+      }
+    } catch (e) {
+      _addLog('DEBUG', 'avatar', 'getPeerAvatar failed for $peerIdHex: $e');
+    }
+  }
+
+  MemoryImage? _imageForPeer(String? peerIdHex) {
+    if (peerIdHex == null || peerIdHex.isEmpty) return null;
+    final hash = _peerAvatarHashes[peerIdHex] ?? _peers[peerIdHex]?.avatarHash;
+    if (hash == null || hash.isEmpty) return null;
+    final cached = _avatarCache[hash];
+    if (cached == null && widget.autoBoot) {
+      unawaited(_fetchPeerAvatar(peerIdHex, hash));
+    }
+    return cached;
+  }
+
+  Future<void> _refreshProfiles() async {
+    if (!widget.autoBoot) return;
+    try {
+      final base = _baseDataDir ?? await _resolveDataDir();
+      _baseDataDir = base;
+      final list = await listProfiles(baseDataDir: base);
+      if (mounted) {
+        setState(() => _profiles = list);
+      }
+    } catch (e) {
+      _addLog('WARN', 'profile', 'listProfiles failed: $e');
+    }
+  }
+
+  Future<void> _switchToProfile(String? profileName) async {
+    if (!widget.autoBoot) {
+      if (mounted) {
+        setState(() => _activeProfileName = profileName);
+      }
+      return;
+    }
+    try {
+      final base = _baseDataDir ?? await _resolveDataDir();
+      _baseDataDir = base;
+      final newDir = await setActiveProfile(
+        baseDataDir: base,
+        name: profileName,
+      );
+      await _meshSub?.cancel();
+      _meshSub = null;
+      await stopMesh();
+      if (mounted) {
+        setState(() {
+          _peers.clear();
+          _peerAvatarHashes.clear();
+          _messages.clear();
+          _unreadCounts.clear();
+          _activePeerId = null;
+          _peerCount = 0;
+          _lanLinks = 0;
+          _wifiP2pLinks = 0;
+          _torLinks = 0;
+          _i2pLinks = 0;
+          _queuedBundles = 0;
+          _myNodeIdHex = null;
+          _ownAvatarHash = null;
+          _ownAvatarImage = null;
+        });
+      }
+      await _startMeshForProfile(
+        profileName: profileName,
+        profileDataDir: newDir,
+      );
+      await _refreshProfiles();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Switched to profile "${profileName ?? "default"}"',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      _addLog('ERROR', 'profile', 'Profile switch failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Profile switch failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<Uint8List?> _pickAvatarBytes() async {
+    if (Platform.isAndroid) {
+      final raw = await _mediaMethod.invokeMethod<dynamic>('pickAvatarImage');
+      if (raw is Uint8List && raw.isNotEmpty) return raw;
+      return null;
+    }
+    // Desktop: try zenity on Linux first, otherwise show a file path input dialog.
+    if (Platform.isLinux) {
+      try {
+        final proc = await Process.run('zenity', const [
+          '--file-selection',
+          '--title=Select Profile Picture',
+          '--file-filter=Images (PNG, JPEG, WebP) | *.png *.jpg *.jpeg *.webp',
+        ]);
+        if (proc.exitCode == 0) {
+          final picked = (proc.stdout as String).trim();
+          if (picked.isNotEmpty && File(picked).existsSync()) {
+            return await File(picked).readAsBytes();
+          }
+          return null;
+        }
+        if (proc.exitCode == 1) {
+          return null; // User cancelled dialog.
+        }
+      } catch (_) {
+        // Fall through to manual file path prompt when zenity is not installed.
+      }
+    }
+    if (!mounted) return null;
+    final ctrl = TextEditingController();
+    final path = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AetherPalette.surface,
+        title: const Text('Select Avatar Image Path'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: InputDecoration(
+            hintText: '/path/to/avatar.png',
+            filled: true,
+            fillColor: AetherPalette.surfaceElevated,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Load'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (path == null || path.isEmpty) return null;
+    final file = File(path);
+    if (!file.existsSync()) {
+      throw Exception('File not found: $path');
+    }
+    return await file.readAsBytes();
+  }
+
+  Future<void> _handlePickAndSetAvatar() async {
+    try {
+      final bytes = await _pickAvatarBytes();
+      if (bytes == null || bytes.isEmpty) return;
+      if (!widget.autoBoot) return;
+      final saved = await setOwnAvatar(bytes: bytes);
+      final img = MemoryImage(saved.bytes);
+      _avatarCache[saved.avatarHash] = img;
+      if (mounted) {
+        setState(() {
+          _ownAvatarHash = saved.avatarHash;
+          _ownAvatarImage = img;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Profile picture updated (${(saved.bytes.length / 1024).toStringAsFixed(1)} KB)',
+            ),
+          ),
+        );
+      }
+      await _refreshProfiles();
+    } catch (e) {
+      _addLog('ERROR', 'avatar', 'Failed to set avatar: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Avatar error: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _handleClearAvatar() async {
+    try {
+      if (widget.autoBoot) {
+        await clearOwnAvatar();
+      }
+      if (mounted) {
+        setState(() {
+          _ownAvatarHash = null;
+          _ownAvatarImage = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Profile picture cleared')),
+        );
+      }
+      await _refreshProfiles();
+    } catch (e) {
+      _addLog('ERROR', 'avatar', 'Failed to clear avatar: $e');
+    }
+  }
+
+  Future<void> _openCreateProfileDialog(VoidCallback onUpdated) async {
+    final nameCtrl = TextEditingController();
+    final aliasCtrl = TextEditingController();
+    final portCtrl = TextEditingController();
+    String? errorText;
+
+    final createdName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: AetherPalette.surface,
+          title: const Text('New Local Profile'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                autofocus: true,
+                maxLength: 48,
+                decoration: InputDecoration(
+                  labelText: 'Profile slug',
+                  hintText: 'e.g. work, personal, node-2',
+                  errorText: errorText,
+                  filled: true,
+                  fillColor: AetherPalette.surfaceElevated,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: aliasCtrl,
+                maxLength: 32,
+                decoration: InputDecoration(
+                  labelText: 'Display alias (optional)',
+                  hintText: 'Defaults to profile slug',
+                  filled: true,
+                  fillColor: AetherPalette.surfaceElevated,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: portCtrl,
+                keyboardType: TextInputType.number,
+                decoration: InputDecoration(
+                  labelText: 'QUIC port (optional)',
+                  hintText: 'Leave blank for auto',
+                  filled: true,
+                  fillColor: AetherPalette.surfaceElevated,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final slug = nameCtrl.text.trim();
+                if (!isValidProfileSlug(slug)) {
+                  setDialogState(() {
+                    errorText = 'Use 1-48 chars: letters, digits, _ or -';
+                  });
+                  return;
+                }
+                int? parsedPort;
+                final portRaw = portCtrl.text.trim();
+                if (portRaw.isNotEmpty) {
+                  parsedPort = int.tryParse(portRaw);
+                  if (parsedPort == null ||
+                      parsedPort < 0 ||
+                      parsedPort > 65535) {
+                    setDialogState(() {
+                      errorText = 'Port must be 0..65535';
+                    });
+                    return;
+                  }
+                }
+                final aliasVal = aliasCtrl.text.trim();
+                if (widget.autoBoot) {
+                  try {
+                    final base = _baseDataDir ?? await _resolveDataDir();
+                    _baseDataDir = base;
+                    await createProfile(
+                      baseDataDir: base,
+                      name: slug,
+                      alias: aliasVal.isEmpty ? null : aliasVal,
+                      quicPort: parsedPort,
+                    );
+                  } catch (e) {
+                    setDialogState(() => errorText = '$e');
+                    return;
+                  }
+                }
+                if (ctx.mounted) Navigator.pop(ctx, slug);
+              },
+              child: const Text('Create'),
+            ),
+          ],
+        ),
+      ),
+    );
+    nameCtrl.dispose();
+    aliasCtrl.dispose();
+    portCtrl.dispose();
+    if (createdName != null && createdName.isNotEmpty) {
+      await _refreshProfiles();
+      onUpdated();
+      await _switchToProfile(createdName);
+      onUpdated();
+    }
+  }
+
+  Future<void> _confirmDeleteProfile(
+    UiProfile profile,
+    VoidCallback onUpdated,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AetherPalette.surface,
+        title: Text('Delete profile "${profile.name}"?'),
+        content: const Text(
+          'This permanently deletes its Ed25519 identity, Noise keys, avatar, and local peer database.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      final wasActive = _activeProfileName == profile.name;
+      if (widget.autoBoot) {
+        final base = _baseDataDir ?? await _resolveDataDir();
+        _baseDataDir = base;
+        await deleteProfile(baseDataDir: base, name: profile.name);
+      }
+      await _refreshProfiles();
+      if (wasActive) {
+        await _switchToProfile(null);
+      }
+      onUpdated();
+    } catch (e) {
+      _addLog('ERROR', 'profile', 'Delete profile failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Delete failed: $e')),
+        );
+      }
+    }
+  }
+
+  void _openProfileSheet() {
+    HapticFeedback.selectionClick();
+    unawaited(_refreshProfiles());
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AetherPalette.surface,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            void refreshSheet() {
+              if (ctx.mounted) setSheetState(() {});
+            }
+
+            final activeLabel = _activeProfileName ?? 'default';
+            final shortId = _myNodeIdHex != null && _myNodeIdHex!.length >= 12
+                ? '${_myNodeIdHex!.substring(0, 12)}...'
+                : 'initializing...';
+            return SafeArea(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  4,
+                  20,
+                  24 + MediaQuery.viewInsetsOf(ctx).bottom,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Profile & Avatar',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: AetherPalette.surfaceElevated,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: AetherPalette.border),
+                      ),
+                      child: Column(
+                        children: [
+                          Row(
+                            children: [
+                              _PeerAvatar(
+                                label: _myAlias,
+                                seed: _myNodeIdHex ?? _myAlias,
+                                image: _ownAvatarImage,
+                                radius: 28,
+                              ),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _myAlias,
+                                      style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      'Profile: $activeLabel · ID: $shortId',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: AetherPalette.textMuted,
+                                        fontFamily: 'monospace',
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Rename alias',
+                                onPressed: () async {
+                                  await _openEditAliasDialog();
+                                  refreshSheet();
+                                },
+                                icon: const Icon(Icons.edit_rounded, size: 20),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: FilledButton.tonalIcon(
+                                  onPressed: () async {
+                                    await _handlePickAndSetAvatar();
+                                    refreshSheet();
+                                  },
+                                  icon: const Icon(
+                                    Icons.photo_camera_rounded,
+                                    size: 18,
+                                  ),
+                                  label: const Text('Set Picture'),
+                                ),
+                              ),
+                              if (_ownAvatarHash != null) ...[
+                                const SizedBox(width: 8),
+                                OutlinedButton.icon(
+                                  onPressed: () async {
+                                    await _handleClearAvatar();
+                                    refreshSheet();
+                                  },
+                                  icon: const Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 18,
+                                  ),
+                                  label: const Text('Clear'),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'LOCAL PROFILES',
+                            style: TextStyle(
+                              fontSize: 11,
+                              letterSpacing: 1.1,
+                              fontWeight: FontWeight.w600,
+                              color: AetherPalette.textMuted,
+                            ),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () =>
+                              _openCreateProfileDialog(refreshSheet),
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: const Text('New Profile'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    if (_profiles.isEmpty)
+                      ListTile(
+                        contentPadding:
+                            const EdgeInsets.symmetric(horizontal: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        tileColor: AetherPalette.surfaceElevated,
+                        leading: _PeerAvatar(
+                          label: _myAlias,
+                          seed: _myNodeIdHex ?? _myAlias,
+                          image: _ownAvatarImage,
+                          radius: 18,
+                        ),
+                        title: Text(_myAlias),
+                        subtitle: const Text('default (active)'),
+                        trailing: const Icon(
+                          Icons.check_circle_rounded,
+                          color: AetherPalette.bleTeal,
+                        ),
+                      )
+                    else
+                      for (final prof in _profiles)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: ListTile(
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              side: BorderSide(
+                                color: prof.isActive
+                                    ? AetherPalette.bleTeal
+                                        .withValues(alpha: 0.6)
+                                    : AetherPalette.border,
+                              ),
+                            ),
+                            tileColor: prof.isActive
+                                ? AetherPalette.bleTeal.withValues(alpha: 0.12)
+                                : AetherPalette.surfaceElevated,
+                            leading: _PeerAvatar(
+                              label: prof.alias ?? prof.name,
+                              seed: prof.nodeIdHex ?? prof.name,
+                              image: prof.avatarHash != null
+                                  ? _avatarCache[prof.avatarHash!]
+                                  : null,
+                              radius: 18,
+                            ),
+                            title: Text(
+                              prof.alias ?? prof.name,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: Text(
+                              '${prof.isDefault ? "default" : prof.name}'
+                              '${prof.quicPort != null ? " · UDP ${prof.quicPort}" : ""}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AetherPalette.textMuted,
+                              ),
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (prof.isActive)
+                                  const Icon(
+                                    Icons.check_circle_rounded,
+                                    color: AetherPalette.bleTeal,
+                                  ),
+                                if (!prof.isDefault)
+                                  IconButton(
+                                    tooltip: 'Delete profile',
+                                    onPressed: () => _confirmDeleteProfile(
+                                      prof,
+                                      refreshSheet,
+                                    ),
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 20,
+                                      color: AetherPalette.textMuted,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                            onTap: prof.isActive
+                                ? null
+                                : () async {
+                                    Navigator.pop(ctx);
+                                    await _switchToProfile(
+                                      prof.isDefault ? null : prof.name,
+                                    );
+                                  },
+                          ),
+                        ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   int get _totalUnreadDms => _unreadCounts.entries
@@ -985,6 +1776,7 @@ class _MeshShellState extends State<MeshShell>
       _messages.add(
         _ChatItem(
           from: 'You',
+          senderIdHex: _myNodeIdHex,
           channel: channel,
           text: text,
           linkTier: _activeHeaderTier,
@@ -1735,32 +2527,57 @@ class _MeshShellState extends State<MeshShell>
         titleSpacing: 16,
         title: Row(
           children: [
-            _AmbientMeshPulse(controller: _pulseCtrl, color: headerColor),
+            if (_activePeerId != null)
+              _PeerAvatar(
+                label: _peers[_activePeerId]?.alias ?? 'Peer',
+                seed: _activePeerId!,
+                image: _imageForPeer(_activePeerId),
+                radius: 18,
+                badgeColor: _peers[_activePeerId] != null
+                    ? linkVisualForTier(_peers[_activePeerId]!.linkTier).$1
+                    : headerColor,
+              )
+            else
+              _AmbientMeshPulse(controller: _pulseCtrl, color: headerColor),
             const SizedBox(width: 12),
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  _activePeerId == null
-                      ? 'Nearby Mesh'
-                      : (_peers[_activePeerId]?.alias ?? 'Peer'),
-                  style: const TextStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w600,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _activePeerId == null
+                        ? 'Nearby Mesh'
+                        : (_peers[_activePeerId]?.alias ?? 'Peer'),
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
-                Text(
-                  _headerSubtitle,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: AetherPalette.textMuted,
+                  Text(
+                    _headerSubtitle,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AetherPalette.textMuted,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Profiles & Avatar',
+            onPressed: _openProfileSheet,
+            icon: _PeerAvatar(
+              label: _myAlias,
+              seed: _myNodeIdHex ?? _myAlias,
+              image: _ownAvatarImage,
+              radius: 15,
+            ),
+          ),
           IconButton(
             tooltip: 'Verbose debug logs',
             onPressed: _openDebugLogsSheet,
@@ -2088,6 +2905,13 @@ class _MeshShellState extends State<MeshShell>
       accent: accent,
       selected: _activePeerId == peer.idHex,
       leadingIcon: icon,
+      leadingWidget: _PeerAvatar(
+        label: peer.alias,
+        seed: peer.idHex,
+        image: _imageForPeer(peer.idHex),
+        radius: 20,
+        badgeColor: accent,
+      ),
       unreadCount: _unreadCounts[peer.idHex] ?? 0,
       trailing: peer.linkTier == 0
           ? IconButton(
@@ -2174,7 +2998,20 @@ class _MeshShellState extends State<MeshShell>
                   controller: _scrollController,
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                   itemCount: visible.length,
-                  itemBuilder: (_, i) => _MessageBubble(item: visible[i]),
+                  itemBuilder: (_, i) {
+                    final msg = visible[i];
+                    final avatarImg = msg.isMe
+                        ? _ownAvatarImage
+                        : _imageForPeer(msg.senderIdHex);
+                    return _MessageBubble(
+                      item: msg,
+                      avatarImage: avatarImg,
+                      avatarLabel: msg.isMe ? _myAlias : msg.from,
+                      avatarSeed: msg.isMe
+                          ? (_myNodeIdHex ?? _myAlias)
+                          : (msg.senderIdHex ?? msg.from),
+                    );
+                  },
                 ),
         ),
         SafeArea(
@@ -2238,10 +3075,72 @@ class _MeshShellState extends State<MeshShell>
   }
 }
 
+class _PeerAvatar extends StatelessWidget {
+  final String label;
+  final String seed;
+  final MemoryImage? image;
+  final double radius;
+  final Color? badgeColor;
+
+  const _PeerAvatar({
+    required this.label,
+    required this.seed,
+    this.image,
+    this.radius = 20,
+    this.badgeColor,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = avatarColorForSeed(seed);
+    final avatar = CircleAvatar(
+      radius: radius,
+      backgroundColor: bg.withValues(alpha: 0.28),
+      foregroundImage: image,
+      child: Text(
+        avatarInitials(label),
+        style: TextStyle(
+          fontSize: radius * 0.72,
+          fontWeight: FontWeight.w700,
+          color: AetherPalette.textPrimary,
+        ),
+      ),
+    );
+    if (badgeColor == null) return avatar;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        avatar,
+        Positioned(
+          right: -1,
+          bottom: -1,
+          child: Container(
+            width: radius * 0.56,
+            height: radius * 0.56,
+            decoration: BoxDecoration(
+              color: badgeColor,
+              shape: BoxShape.circle,
+              border: Border.all(color: AetherPalette.surface, width: 1.8),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _MessageBubble extends StatelessWidget {
   final _ChatItem item;
+  final MemoryImage? avatarImage;
+  final String avatarLabel;
+  final String avatarSeed;
 
-  const _MessageBubble({required this.item});
+  const _MessageBubble({
+    required this.item,
+    this.avatarImage,
+    required this.avatarLabel,
+    required this.avatarSeed,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -2252,52 +3151,68 @@ class _MessageBubble extends StatelessWidget {
         ? AetherPalette.bleTeal.withValues(alpha: 0.35)
         : AetherPalette.border;
 
-    return Align(
-      alignment: item.isMe ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: math.min(MediaQuery.sizeOf(context).width * 0.78, 520),
+    final bubble = ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: math.min(MediaQuery.sizeOf(context).width * 0.72, 500),
+      ),
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.only(
+            topLeft: const Radius.circular(18),
+            topRight: const Radius.circular(18),
+            bottomLeft: Radius.circular(item.isMe ? 18 : 6),
+            bottomRight: Radius.circular(item.isMe ? 6 : 18),
+          ),
+          border: Border.all(color: border),
         ),
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(18),
-              topRight: const Radius.circular(18),
-              bottomLeft: Radius.circular(item.isMe ? 18 : 6),
-              bottomRight: Radius.circular(item.isMe ? 6 : 18),
-            ),
-            border: Border.all(color: border),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    item.from,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: AetherPalette.textMuted,
-                    ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  item.from,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: AetherPalette.textMuted,
                   ),
-                  const SizedBox(width: 6),
-                  Icon(icon, size: 12, color: accent),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                item.text,
-                style: const TextStyle(fontSize: 15, height: 1.35),
-              ),
-            ],
-          ),
+                ),
+                const SizedBox(width: 6),
+                Icon(icon, size: 12, color: accent),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              item.text,
+              style: const TextStyle(fontSize: 15, height: 1.35),
+            ),
+          ],
         ),
       ),
+    );
+
+    final miniAvatar = Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: _PeerAvatar(
+        label: avatarLabel,
+        seed: avatarSeed,
+        image: avatarImage,
+        radius: 14,
+      ),
+    );
+
+    return Row(
+      mainAxisAlignment:
+          item.isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: item.isMe
+          ? [bubble, const SizedBox(width: 8), miniAvatar]
+          : [miniAvatar, const SizedBox(width: 8), bubble],
     );
   }
 }
@@ -2308,6 +3223,7 @@ class _PeerCard extends StatelessWidget {
   final Color accent;
   final bool selected;
   final IconData leadingIcon;
+  final Widget? leadingWidget;
   final int unreadCount;
   final Widget? trailing;
   final VoidCallback onTap;
@@ -2319,6 +3235,7 @@ class _PeerCard extends StatelessWidget {
     required this.selected,
     required this.leadingIcon,
     required this.onTap,
+    this.leadingWidget,
     this.unreadCount = 0,
     this.trailing,
   });
@@ -2344,11 +3261,12 @@ class _PeerCard extends StatelessWidget {
           ),
           child: Row(
             children: [
-              CircleAvatar(
-                radius: 20,
-                backgroundColor: accent.withValues(alpha: 0.15),
-                child: Icon(leadingIcon, color: accent, size: 20),
-              ),
+              leadingWidget ??
+                  CircleAvatar(
+                    radius: 20,
+                    backgroundColor: accent.withValues(alpha: 0.15),
+                    child: Icon(leadingIcon, color: accent, size: 20),
+                  ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
