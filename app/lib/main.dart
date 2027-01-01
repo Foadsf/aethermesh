@@ -402,14 +402,19 @@ class _MeshShellState extends State<MeshShell>
     WidgetsBinding.instance.addObserver(this);
     _pulseCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(seconds: 3),
-    )..repeat();
+      duration: const Duration(milliseconds: 1200),
+      value: 1, // at rest: only the solid dot is painted
+    );
     _myAlias = 'node-${DateTime.now().millisecondsSinceEpoch % 9000 + 1000}';
     _addLog('INFO', 'ui', 'AetherMesh UI initialized (alias=$_myAlias)');
     if (widget.autoBoot) {
       unawaited(_bootMesh());
     }
   }
+
+  /// One ripple per real mesh event. A perpetual `repeat()` here forces a full-rate redraw of
+  /// the screen for as long as the app is open, which is a whole core and the battery.
+  void _pulse() => unawaited(_pulseCtrl.forward(from: 0));
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -843,6 +848,7 @@ class _MeshShellState extends State<MeshShell>
       if (!mounted) return;
       switch (event) {
         case UiEvent_PeerUpdated(:final field0):
+          if (!_peers.containsKey(field0.idHex)) _pulse();
           _addLog(
             'INFO',
             'mesh',
@@ -903,6 +909,7 @@ class _MeshShellState extends State<MeshShell>
             'mesh',
             'Message from $fromAlias (${isDirect ? "DM" : "#$routedChannel"}, tier=$linkTier, ${text.length}B)',
           );
+          _pulse();
           final activeChannel = _activePeerId ?? 'nearby';
           final isDesktop = MediaQuery.sizeOf(context).width >= 760;
           final viewingThread =
@@ -1048,7 +1055,8 @@ class _MeshShellState extends State<MeshShell>
       );
       String? restoredChannel;
       try {
-        final f = File('$profileDataDir${Platform.pathSeparator}last_channel.txt');
+        final f =
+            File('$profileDataDir${Platform.pathSeparator}last_channel.txt');
         if (f.existsSync()) {
           final v = f.readAsStringSync().trim();
           if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(v)) {
@@ -3738,35 +3746,38 @@ class _AmbientMeshPulse extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      width: 28,
-      height: 28,
-      child: AnimatedBuilder(
-        animation: controller,
-        builder: (_, __) {
-          final t = controller.value;
-          return Stack(
-            alignment: Alignment.center,
-            children: [
-              Container(
-                width: 10 + 18 * t,
-                height: 10 + 18 * t,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: color.withValues(alpha: (1 - t) * 0.7),
-                    width: 1.8,
+    return RepaintBoundary(
+      child: SizedBox(
+        width: 28,
+        height: 28,
+        child: AnimatedBuilder(
+          animation: controller,
+          builder: (_, __) {
+            final t = controller.value;
+            return Stack(
+              alignment: Alignment.center,
+              children: [
+                Container(
+                  width: 10 + 18 * t,
+                  height: 10 + 18 * t,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: color.withValues(alpha: (1 - t) * 0.7),
+                      width: 1.8,
+                    ),
                   ),
                 ),
-              ),
-              Container(
-                width: 10,
-                height: 10,
-                decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-              ),
-            ],
-          );
-        },
+                Container(
+                  width: 10,
+                  height: 10,
+                  decoration:
+                      BoxDecoration(color: color, shape: BoxShape.circle),
+                ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
