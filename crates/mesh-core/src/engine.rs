@@ -1321,7 +1321,15 @@ impl MeshEngine {
             .await;
         let _ = self.transport.broadcast_ble_envelope(local_raw).await;
 
-        // 2. Sanitized anonymous overlay beacon (Tor v3 + I2P) — strips all local IP & clearnet data
+        // 2. If this profile has an avatar configured, advertise its SHA-256 hash over QUIC first
+        // so LAN peers receive avatars immediately without waiting on anonymous overlay circuits.
+        if self.own_avatar_hash().await.is_some() {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), self.broadcast_profile_meta()).await;
+        }
+
+        // 3. Sanitized anonymous overlay beacon (Tor v3 + I2P) — strips all local IP & clearnet data
+        // and runs in the background so a slow Tor/I2P stream never stalls LAN beacons or peer pruning.
         if privacy_profile != PrivacyProfile::LocalOnly {
             let sanitized_known: Vec<(NodeId, OverlayEndpoints)> = known_overlay_peers
                 .into_iter()
@@ -1339,15 +1347,11 @@ impl MeshEngine {
                 known_overlay_peers: sanitized_known,
             };
             let anon_raw = self.encode_signed(None, anon_payload, 1, false).await?;
-            self.transport
-                .broadcast_overlay_envelope(anon_raw, None)
-                .await;
-        }
-
-        // 3. If this profile has an avatar configured, advertise its SHA-256 hash over QUIC/overlay
-        // via a backwards-compatible `ProfileMeta` envelope (old peers ignore it cleanly).
-        if self.own_avatar_hash().await.is_some() {
-            let _ = self.broadcast_profile_meta().await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.transport.broadcast_overlay_envelope(anon_raw, None),
+            )
+            .await;
         }
 
         Ok(())

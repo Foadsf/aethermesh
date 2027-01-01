@@ -2,7 +2,7 @@ use crate::overlay::InboundOverlayPacket;
 use crate::wire::{read_framed, write_framed, LinkKind, NodeId, OVERLAY_VIRTUAL_PORT};
 use anyhow::{anyhow, bail, Result};
 use arti_client::config::TorClientConfigBuilder;
-use arti_client::{DataStream, TorClient};
+use arti_client::{DataWriter, TorClient};
 use futures::StreamExt;
 use safelog::DisplayRedacted;
 use std::collections::HashMap;
@@ -15,13 +15,14 @@ use tor_hsservice::{handle_rend_requests, RunningOnionService};
 
 const TOR_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const TOR_DIAL_COOLDOWN: Duration = Duration::from_secs(60);
+const TOR_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Embedded pure-Rust Tor v3 Onion Service & client powered by Arti (`arti-client` + `tor-hsservice`).
 pub struct TorOverlay {
     client: Arc<TorClient<tor_rtcompat::PreferredRuntime>>,
     _service: Arc<RunningOnionService>,
     onion_address: String,
-    streams: RwLock<HashMap<NodeId, Arc<Mutex<DataStream>>>>,
+    streams: Arc<RwLock<HashMap<NodeId, Arc<Mutex<DataWriter>>>>>,
     dial_cooldowns: Mutex<HashMap<NodeId, Instant>>,
     inbound_tx: mpsc::Sender<InboundOverlayPacket>,
 }
@@ -77,7 +78,7 @@ impl TorOverlay {
             client,
             _service: service,
             onion_address,
-            streams: RwLock::new(HashMap::new()),
+            streams: Arc::new(RwLock::new(HashMap::new())),
             dial_cooldowns: Mutex::new(HashMap::new()),
             inbound_tx: inbound_tx.clone(),
         });
@@ -142,29 +143,36 @@ impl TorOverlay {
             Err(_) => bail!("Tor dial to {onion_host} timed out"),
         };
         self.dial_cooldowns.lock().await.remove(&peer);
-        let shared = Arc::new(Mutex::new(stream));
-        self.streams.write().await.insert(peer, shared.clone());
+        // Split into independent read/write halves so the inbound reader task never holds the
+        // writer mutex (holding one Mutex across `read_framed().await` deadlocks all outbound sends).
+        let (mut reader, writer) = stream.split();
+        let writer = Arc::new(Mutex::new(writer));
+        self.streams.write().await.insert(peer, writer.clone());
 
         let tx = self.inbound_tx.clone();
+        let streams_ref = self.streams.clone();
+        let writer_ref = writer;
         let peer_id = peer;
         tokio::spawn(async move {
-            loop {
-                let frame = {
-                    let mut guard = shared.lock().await;
-                    read_framed(&mut *guard).await
-                };
-                match frame {
-                    Ok(raw) => {
-                        let _ = tx
-                            .send(InboundOverlayPacket {
-                                raw,
-                                kind: LinkKind::TorOnion,
-                                peer_hint: Some(peer_id),
-                            })
-                            .await;
-                    }
-                    Err(_) => break,
+            while let Ok(raw) = read_framed(&mut reader).await {
+                if tx
+                    .send(InboundOverlayPacket {
+                        raw,
+                        kind: LinkKind::TorOnion,
+                        peer_hint: Some(peer_id),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
+            }
+            let mut map = streams_ref.write().await;
+            if map
+                .get(&peer_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &writer_ref))
+            {
+                map.remove(&peer_id);
             }
         });
 
@@ -172,24 +180,29 @@ impl TorOverlay {
     }
 
     pub async fn send_envelope(&self, peer: NodeId, raw: &[u8]) -> Result<()> {
-        let stream = self
+        let writer = self
             .streams
             .read()
             .await
             .get(&peer)
             .cloned()
             .ok_or_else(|| anyhow!("no active Tor stream for peer"))?;
-        let mut guard = stream.lock().await;
-        if write_framed(&mut *guard, raw).await.is_err() {
-            drop(guard);
-            self.streams.write().await.remove(&peer);
-            bail!("Tor stream closed");
+        let res = {
+            let mut guard = writer.lock().await;
+            tokio::time::timeout(TOR_SEND_TIMEOUT, write_framed(&mut *guard, raw)).await
+        };
+        if !matches!(res, Ok(Ok(()))) {
+            let mut map = self.streams.write().await;
+            if map.get(&peer).is_some_and(|cur| Arc::ptr_eq(cur, &writer)) {
+                map.remove(&peer);
+            }
+            bail!("Tor stream write failed or timed out");
         }
         Ok(())
     }
 
     pub async fn broadcast_envelope(&self, raw: &[u8], exclude: Option<NodeId>) {
-        let targets: Vec<(NodeId, Arc<Mutex<DataStream>>)> = self
+        let targets: Vec<(NodeId, Arc<Mutex<DataWriter>>)> = self
             .streams
             .read()
             .await
@@ -198,17 +211,26 @@ impl TorOverlay {
             .map(|(id, s)| (*id, s.clone()))
             .collect();
 
-        let mut dead = Vec::new();
-        for (id, stream) in targets {
-            let mut guard = stream.lock().await;
-            if write_framed(&mut *guard, raw).await.is_err() {
-                dead.push(id);
-            }
-        }
+        let results =
+            futures::future::join_all(targets.into_iter().map(|(id, writer)| async move {
+                let res = {
+                    let mut guard = writer.lock().await;
+                    tokio::time::timeout(TOR_SEND_TIMEOUT, write_framed(&mut *guard, raw)).await
+                };
+                (id, writer, !matches!(res, Ok(Ok(()))))
+            }))
+            .await;
+
+        let dead: Vec<(NodeId, Arc<Mutex<DataWriter>>)> = results
+            .into_iter()
+            .filter_map(|(id, w, failed)| failed.then_some((id, w)))
+            .collect();
         if !dead.is_empty() {
             let mut map = self.streams.write().await;
-            for id in dead {
-                map.remove(&id);
+            for (id, writer) in dead {
+                if map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &writer)) {
+                    map.remove(&id);
+                }
             }
         }
     }

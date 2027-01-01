@@ -562,7 +562,10 @@ pub async fn start_mesh(
                             format!("Rejected QUIC packet from {}: {err}", pkt.remote_addr),
                         );
                     } else if newly_seen {
-                        let _ = quic_eng.broadcast_beacon().await;
+                        let eng = quic_eng.clone();
+                        tokio::spawn(async move {
+                            let _ = eng.broadcast_beacon().await;
+                        });
                     }
                 }
             }
@@ -863,8 +866,12 @@ fn spawn_tor_bootstrap(rt: Arc<MeshRuntime>) {
     tokio::spawn(async move {
         let (prog_tx, mut prog_rx) = mpsc::channel::<(u8, String)>(32);
         let ui_prog = rt.ui_tx.clone();
+        let prog_overlays = rt.overlays.clone();
         tokio::spawn(async move {
             while let Some((pct, msg)) = prog_rx.recv().await {
+                if prog_overlays.read().await.tor_ready {
+                    break;
+                }
                 let _ = ui_prog.send(UiEvent::TorStatus {
                     ready: false,
                     progress_pct: pct,
@@ -964,7 +971,10 @@ async fn reconnect_saved_overlay_peers(rt: &Arc<MeshRuntime>) {
         .await
         .sample_overlay_peers(MAX_OVERLAY_PEERS);
     for (peer_id, endpoints) in saved {
-        let _ = rt.transport.connect_overlay_peer(peer_id, endpoints).await;
+        let transport = rt.transport.clone();
+        tokio::spawn(async move {
+            let _ = transport.connect_overlay_peer(peer_id, endpoints).await;
+        });
     }
 }
 

@@ -472,7 +472,10 @@ impl CliNode {
                                 remote = %pkt.remote_addr,
                                 "Registered bidirectional QUIC link; sending immediate return beacon"
                             );
-                            let _ = quic_eng.broadcast_beacon().await;
+                            let eng = quic_eng.clone();
+                            tokio::spawn(async move {
+                                let _ = eng.broadcast_beacon().await;
+                            });
                         }
                     }
                 }
@@ -1023,10 +1026,10 @@ async fn reconnect_saved_overlay_peers(node: &Arc<CliNode>) {
         .await
         .sample_overlay_peers(MAX_OVERLAY_PEERS);
     for (peer_id, endpoints) in saved {
-        let _ = node
-            .transport
-            .connect_overlay_peer(peer_id, endpoints)
-            .await;
+        let transport = node.transport.clone();
+        tokio::spawn(async move {
+            let _ = transport.connect_overlay_peer(peer_id, endpoints).await;
+        });
     }
 }
 

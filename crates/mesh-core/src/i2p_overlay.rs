@@ -8,11 +8,17 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::WriteHalf;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use yosemite::{style::Stream as SamStreamStyle, DestinationKind, Session, SessionOptions};
 
 const DEFAULT_SAM_PORT: u16 = 7656;
 const EMBEDDED_SAM_PORT: u16 = 17656;
+const I2P_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+type SharedI2pWriter = Arc<Mutex<WriteHalf<yosemite::Stream>>>;
+type I2pStreamMap = Arc<RwLock<HashMap<NodeId, SharedI2pWriter>>>;
 
 /// Embedded I2P Garlic Overlay:
 /// 1. Attaches to an existing local SAMv3 bridge (`127.0.0.1:7656`) if present.
@@ -20,7 +26,7 @@ const EMBEDDED_SAM_PORT: u16 = 17656;
 pub struct I2pOverlay {
     session: Mutex<Session<SamStreamStyle>>,
     local_destination: String,
-    streams: RwLock<HashMap<NodeId, Arc<Mutex<yosemite::Stream>>>>,
+    streams: I2pStreamMap,
     inbound_tx: mpsc::Sender<InboundOverlayPacket>,
 }
 
@@ -69,7 +75,7 @@ impl I2pOverlay {
         let overlay = Arc::new(Self {
             session: Mutex::new(session),
             local_destination,
-            streams: RwLock::new(HashMap::new()),
+            streams: Arc::new(RwLock::new(HashMap::new())),
             inbound_tx: inbound_tx.clone(),
         });
 
@@ -121,28 +127,33 @@ impl I2pOverlay {
             let mut sess = self.session.lock().await;
             sess.connect(remote_dest).await?
         };
-        let shared = Arc::new(Mutex::new(stream));
-        self.streams.write().await.insert(peer, shared.clone());
+        let (mut reader, writer) = tokio::io::split(stream);
+        let writer = Arc::new(Mutex::new(writer));
+        self.streams.write().await.insert(peer, writer.clone());
 
         let tx = self.inbound_tx.clone();
+        let streams_ref = self.streams.clone();
+        let writer_ref = writer;
         tokio::spawn(async move {
-            loop {
-                let frame = {
-                    let mut guard = shared.lock().await;
-                    read_framed(&mut *guard).await
-                };
-                match frame {
-                    Ok(raw) => {
-                        let _ = tx
-                            .send(InboundOverlayPacket {
-                                raw,
-                                kind: LinkKind::I2pGarlic,
-                                peer_hint: Some(peer),
-                            })
-                            .await;
-                    }
-                    Err(_) => break,
+            while let Ok(raw) = read_framed(&mut reader).await {
+                if tx
+                    .send(InboundOverlayPacket {
+                        raw,
+                        kind: LinkKind::I2pGarlic,
+                        peer_hint: Some(peer),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
+            }
+            let mut map = streams_ref.write().await;
+            if map
+                .get(&peer)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &writer_ref))
+            {
+                map.remove(&peer);
             }
         });
 
@@ -150,24 +161,29 @@ impl I2pOverlay {
     }
 
     pub async fn send_envelope(&self, peer: NodeId, raw: &[u8]) -> Result<()> {
-        let stream = self
+        let writer = self
             .streams
             .read()
             .await
             .get(&peer)
             .cloned()
             .ok_or_else(|| anyhow!("no active I2P stream for peer"))?;
-        let mut guard = stream.lock().await;
-        if write_framed(&mut *guard, raw).await.is_err() {
-            drop(guard);
-            self.streams.write().await.remove(&peer);
-            bail!("I2P stream closed");
+        let res = {
+            let mut guard = writer.lock().await;
+            tokio::time::timeout(I2P_SEND_TIMEOUT, write_framed(&mut *guard, raw)).await
+        };
+        if !matches!(res, Ok(Ok(()))) {
+            let mut map = self.streams.write().await;
+            if map.get(&peer).is_some_and(|cur| Arc::ptr_eq(cur, &writer)) {
+                map.remove(&peer);
+            }
+            bail!("I2P stream write failed or timed out");
         }
         Ok(())
     }
 
     pub async fn broadcast_envelope(&self, raw: &[u8], exclude: Option<NodeId>) {
-        let targets: Vec<(NodeId, Arc<Mutex<yosemite::Stream>>)> = self
+        let targets: Vec<(NodeId, SharedI2pWriter)> = self
             .streams
             .read()
             .await
@@ -176,17 +192,26 @@ impl I2pOverlay {
             .map(|(id, s)| (*id, s.clone()))
             .collect();
 
-        let mut dead = Vec::new();
-        for (id, stream) in targets {
-            let mut guard = stream.lock().await;
-            if write_framed(&mut *guard, raw).await.is_err() {
-                dead.push(id);
-            }
-        }
+        let results =
+            futures::future::join_all(targets.into_iter().map(|(id, writer)| async move {
+                let res = {
+                    let mut guard = writer.lock().await;
+                    tokio::time::timeout(I2P_SEND_TIMEOUT, write_framed(&mut *guard, raw)).await
+                };
+                (id, writer, !matches!(res, Ok(Ok(()))))
+            }))
+            .await;
+
+        let dead: Vec<(NodeId, SharedI2pWriter)> = results
+            .into_iter()
+            .filter_map(|(id, w, failed)| failed.then_some((id, w)))
+            .collect();
         if !dead.is_empty() {
             let mut map = self.streams.write().await;
-            for id in dead {
-                map.remove(&id);
+            for (id, writer) in dead {
+                if map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &writer)) {
+                    map.remove(&id);
+                }
             }
         }
     }
