@@ -8,10 +8,10 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use if_addrs::IfAddr;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -161,17 +161,19 @@ impl LanDiscovery {
             let tx_peer = discovered_tx.clone();
             let rx_task = tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
+                let mut filter = BeaconFilter::default();
+                let mut local_ips = LocalIps::default();
                 while let Ok((n, src)) = rx_sock.recv_from(&mut buf).await {
                     let Ok(pkt) = postcard::from_bytes::<LanBeaconPacket>(&buf[..n]) else {
                         continue;
                     };
-                    if pkt.node_id == my_id || !verify_lan_beacon(&pkt) {
+                    if pkt.node_id == my_id || !filter.accept(&buf[..n], &pkt, src.ip()) {
                         continue;
                     }
                     let mut addrs = vec![SocketAddr::new(src.ip(), pkt.quic_port)];
                     // If the peer is another profile co-located on this same host, also offer
                     // localhost fallback in case a host firewall filters hairpin traffic on LAN IP.
-                    if is_local_ip(src.ip()) {
+                    if local_ips.contains(src.ip()) {
                         let loopback =
                             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), pkt.quic_port);
                         if !addrs.contains(&loopback) {
@@ -216,10 +218,10 @@ impl LanDiscovery {
                                 if v4.ip.is_link_local() || !seen_ips.insert(v4.ip) {
                                     continue;
                                 }
-                                if send_via_ipv4_interface(v4.ip, v4.broadcast, &raw, mcast_dst) {
-                                    sent_per_iface = true;
-                                }
-                                if let Some(bcast) = v4.broadcast {
+                                let (mcast_ok, bcast_ok) =
+                                    send_via_ipv4_interface(v4.ip, v4.broadcast, &raw, mcast_dst);
+                                sent_per_iface |= mcast_ok;
+                                if let (Some(bcast), false) = (v4.broadcast, bcast_ok) {
                                     bcasts.insert(bcast);
                                 }
                             }
@@ -243,31 +245,32 @@ impl LanDiscovery {
     }
 }
 
+/// Sends out of one interface; returns whether the multicast and the subnet broadcast went out.
 fn send_via_ipv4_interface(
     local_ip: Ipv4Addr,
     broadcast: Option<Ipv4Addr>,
     raw: &[u8],
     mcast_dst: SocketAddr,
-) -> bool {
+) -> (bool, bool) {
     let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
-        return false;
+        return (false, false);
     };
     let _ = sock.set_broadcast(true);
     let _ = sock.set_multicast_loop_v4(true);
     let _ = sock.set_multicast_ttl_v4(1);
     if sock.set_multicast_if_v4(&local_ip).is_err() {
-        return false;
+        return (false, false);
     }
     if sock.bind(&SocketAddrV4::new(local_ip, 0).into()).is_err() {
-        return false;
+        return (false, false);
     }
     let std_udp: std::net::UdpSocket = sock.into();
     let mcast_ok = std_udp.send_to(raw, mcast_dst).is_ok();
-    if let Some(bcast) = broadcast {
+    let bcast_ok = broadcast.is_some_and(|bcast| {
         let bcast_dst = SocketAddr::V4(SocketAddrV4::new(bcast, LAN_DISCOVERY_PORT));
-        let _ = std_udp.send_to(raw, bcast_dst);
-    }
-    mcast_ok
+        std_udp.send_to(raw, bcast_dst).is_ok()
+    });
+    (mcast_ok, bcast_ok)
 }
 
 /// Returns `(ip, netmask)` for every active non-loopback, non-link-local IPv4 interface.
@@ -324,13 +327,58 @@ pub fn prioritize_lan_addrs(
     deduped
 }
 
-fn is_local_ip(ip: IpAddr) -> bool {
-    if ip.is_loopback() {
-        return true;
+/// Drops the copies of a beacon that arrive over several interfaces, by multicast and by broadcast,
+/// before the signature check. Only verified beacons are remembered, so a forged one cannot
+/// suppress the real one.
+#[derive(Default)]
+struct BeaconFilter {
+    last: HashMap<NodeId, (Vec<u8>, HashSet<IpAddr>)>,
+}
+
+impl BeaconFilter {
+    const MAX_NODES: usize = 256;
+    const MAX_SOURCES: usize = 16;
+
+    /// True if this beacon is authentic and new, or known but seen from a new source address.
+    fn accept(&mut self, raw: &[u8], pkt: &LanBeaconPacket, src: IpAddr) -> bool {
+        if let Some((known, sources)) = self.last.get_mut(&pkt.node_id) {
+            if known == raw {
+                return sources.len() < Self::MAX_SOURCES && sources.insert(src);
+            }
+        }
+        if !verify_lan_beacon(pkt) {
+            return false;
+        }
+        if self.last.len() >= Self::MAX_NODES {
+            self.last.clear();
+        }
+        self.last
+            .insert(pkt.node_id, (raw.to_vec(), HashSet::from([src])));
+        true
     }
-    if_addrs::get_if_addrs()
-        .map(|ifaces| ifaces.into_iter().any(|i| i.ip() == ip))
-        .unwrap_or(false)
+}
+
+/// This host's addresses, listed again at most every `REFRESH`.
+#[derive(Default)]
+struct LocalIps {
+    listed: Option<(Instant, HashSet<IpAddr>)>,
+}
+
+impl LocalIps {
+    const REFRESH: Duration = Duration::from_secs(10);
+
+    fn contains(&mut self, ip: IpAddr) -> bool {
+        if ip.is_loopback() {
+            return true;
+        }
+        if !matches!(&self.listed, Some((at, _)) if at.elapsed() < Self::REFRESH) {
+            let ips = if_addrs::get_if_addrs()
+                .map(|ifaces| ifaces.into_iter().map(|i| i.ip()).collect())
+                .unwrap_or_default();
+            self.listed = Some((Instant::now(), ips));
+        }
+        matches!(&self.listed, Some((_, ips)) if ips.contains(&ip))
+    }
 }
 
 fn build_lan_udp_socket() -> Result<UdpSocket> {
@@ -402,6 +450,31 @@ fn verify_lan_beacon(pkt: &LanBeaconPacket) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacon_copies_are_dropped_and_forgeries_cannot_block_the_real_one() {
+        let id = NodeIdentity::generate().unwrap();
+        let raw = build_signed_lan_beacon(&id, "a", 41777).unwrap();
+        let pkt: LanBeaconPacket = postcard::from_bytes(&raw).unwrap();
+        let (eth, wifi): (IpAddr, IpAddr) =
+            ("10.0.0.2".parse().unwrap(), "10.0.1.2".parse().unwrap());
+        let mut filter = BeaconFilter::default();
+
+        let mut forged = pkt.clone();
+        forged.quic_port = 1;
+        let forged_raw = postcard::to_allocvec(&forged).unwrap();
+        assert!(!filter.accept(&forged_raw, &forged, eth));
+        assert!(!filter.accept(&forged_raw, &forged, eth), "still refused");
+
+        assert!(filter.accept(&raw, &pkt, eth));
+        assert!(!filter.accept(&raw, &pkt, eth), "a copy");
+        assert!(filter.accept(&raw, &pkt, wifi), "another route to the peer");
+        assert!(!filter.accept(&forged_raw, &forged, eth));
+
+        let moved = build_signed_lan_beacon(&id, "a", 41999).unwrap();
+        let moved_pkt: LanBeaconPacket = postcard::from_bytes(&moved).unwrap();
+        assert!(filter.accept(&moved, &moved_pkt, eth), "changed beacon");
+    }
 
     #[test]
     fn prioritize_lan_addrs_prefers_shared_subnet_over_docker_and_p2p_nics() {
