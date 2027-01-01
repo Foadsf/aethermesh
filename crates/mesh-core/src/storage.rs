@@ -13,6 +13,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_OVERLAY_PEERS: usize = 8;
 const MAX_STORED_PEERS: usize = 256;
+const MAX_STORED_MESSAGES: i64 = 5000;
+
+/// Persisted chat message stored in per-profile `<data_dir>/mesh.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredChatMessage {
+    pub id: i64,
+    pub channel: String,
+    pub from_alias: String,
+    pub sender_id_hex: Option<String>,
+    pub text: String,
+    pub link_tier: u8,
+    pub is_me: bool,
+    pub timestamp_ms: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 struct PersistedIdentity {
@@ -184,7 +198,19 @@ impl MeshDb {
                  mime_type TEXT NOT NULL,
                  data BLOB NOT NULL,
                  updated_at INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS chat_messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 channel TEXT NOT NULL,
+                 from_alias TEXT NOT NULL,
+                 sender_id_hex TEXT,
+                 text TEXT NOT NULL,
+                 link_tier INTEGER NOT NULL,
+                 is_me INTEGER NOT NULL,
+                 timestamp_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_id
+                 ON chat_messages (channel, id);",
         )?;
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -356,6 +382,131 @@ impl MeshDb {
             .get_peer_avatar_hash(node_id)?
             .is_some_and(|h| h.eq_ignore_ascii_case(expected_hash)))
     }
+
+    /// Appends a chat message into per-profile SQLite `chat_messages` and prunes beyond the cap.
+    pub fn append_message(&self, msg: &StoredChatMessage) -> Result<i64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mesh.db mutex poisoned"))?;
+        let ts = if msg.timestamp_ms == 0 {
+            now_ms()
+        } else {
+            msg.timestamp_ms
+        };
+        conn.execute(
+            "INSERT INTO chat_messages
+                 (channel, from_alias, sender_id_hex, text, link_tier, is_me, timestamp_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg.channel,
+                msg.from_alias,
+                msg.sender_id_hex,
+                msg.text,
+                i64::from(msg.link_tier),
+                if msg.is_me { 1i64 } else { 0i64 },
+                ts as i64,
+            ],
+        )?;
+        let row_id = conn.last_insert_rowid();
+        // Keep storage bounded while preserving the most recent MAX_STORED_MESSAGES entries.
+        let _ = conn.execute(
+            "DELETE FROM chat_messages
+             WHERE id <= (SELECT id FROM chat_messages ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+            params![MAX_STORED_MESSAGES],
+        );
+        Ok(row_id)
+    }
+
+    /// Loads up to `limit` most recent messages (all channels or one specific channel),
+    /// returned in chronological order (oldest first).
+    pub fn load_messages(
+        &self,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<StoredChatMessage>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mesh.db mutex poisoned"))?;
+        let lim = limit.clamp(1, MAX_STORED_MESSAGES as usize) as i64;
+        let mut rows_out = Vec::new();
+        if let Some(ch) = channel {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel, from_alias, sender_id_hex, text, link_tier, is_me, timestamp_ms
+                 FROM (
+                     SELECT id, channel, from_alias, sender_id_hex, text, link_tier, is_me, timestamp_ms
+                     FROM chat_messages
+                     WHERE channel = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2
+                 )
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map(params![ch, lim], |r| {
+                let tier: i64 = r.get(5)?;
+                let is_me: i64 = r.get(6)?;
+                let ts: i64 = r.get(7)?;
+                Ok(StoredChatMessage {
+                    id: r.get(0)?,
+                    channel: r.get(1)?,
+                    from_alias: r.get(2)?,
+                    sender_id_hex: r.get(3)?,
+                    text: r.get(4)?,
+                    link_tier: tier.clamp(0, 255) as u8,
+                    is_me: is_me != 0,
+                    timestamp_ms: ts.max(0) as u64,
+                })
+            })?;
+            for item in mapped {
+                rows_out.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel, from_alias, sender_id_hex, text, link_tier, is_me, timestamp_ms
+                 FROM (
+                     SELECT id, channel, from_alias, sender_id_hex, text, link_tier, is_me, timestamp_ms
+                     FROM chat_messages
+                     ORDER BY id DESC
+                     LIMIT ?1
+                 )
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map(params![lim], |r| {
+                let tier: i64 = r.get(5)?;
+                let is_me: i64 = r.get(6)?;
+                let ts: i64 = r.get(7)?;
+                Ok(StoredChatMessage {
+                    id: r.get(0)?,
+                    channel: r.get(1)?,
+                    from_alias: r.get(2)?,
+                    sender_id_hex: r.get(3)?,
+                    text: r.get(4)?,
+                    link_tier: tier.clamp(0, 255) as u8,
+                    is_me: is_me != 0,
+                    timestamp_ms: ts.max(0) as u64,
+                })
+            })?;
+            for item in mapped {
+                rows_out.push(item?);
+            }
+        }
+        Ok(rows_out)
+    }
+
+    /// Clears stored messages for a single channel or all channels when `channel` is `None`.
+    pub fn clear_messages(&self, channel: Option<&str>) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mesh.db mutex poisoned"))?;
+        if let Some(ch) = channel {
+            conn.execute("DELETE FROM chat_messages WHERE channel = ?1", params![ch])?;
+        } else {
+            conn.execute("DELETE FROM chat_messages", [])?;
+        }
+        Ok(())
+    }
 }
 
 fn clear_avatar_files(data_dir: &Path) {
@@ -415,5 +566,71 @@ mod tests {
         assert!(sample[0].1.iroh_id.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_messages_persist_across_db_reopen_and_channel_filter() {
+        let dir = std::env::temp_dir().join(format!("aethermesh-chat-{}", rand::random::<u64>()));
+        let peer_ch = "2d9034d369effb3a4e0799e29315e36f536ca6c0776d79bef4a08e058d649819";
+        {
+            let db = MeshDb::open(&dir).unwrap();
+            db.append_message(&StoredChatMessage {
+                id: 0,
+                channel: "nearby".into(),
+                from_alias: "You".into(),
+                sender_id_hex: Some("aa".repeat(32)),
+                text: "hello nearby".into(),
+                link_tier: 2,
+                is_me: true,
+                timestamp_ms: 1000,
+            })
+            .unwrap();
+            db.append_message(&StoredChatMessage {
+                id: 0,
+                channel: peer_ch.into(),
+                from_alias: "You".into(),
+                sender_id_hex: Some("aa".repeat(32)),
+                text: "hi Liana".into(),
+                link_tier: 3,
+                is_me: true,
+                timestamp_ms: 2000,
+            })
+            .unwrap();
+            db.append_message(&StoredChatMessage {
+                id: 0,
+                channel: peer_ch.into(),
+                from_alias: "Liana School".into(),
+                sender_id_hex: Some(peer_ch.into()),
+                text: "Gym moves to Mon/Thu".into(),
+                link_tier: 3,
+                is_me: false,
+                timestamp_ms: 3000,
+            })
+            .unwrap();
+        }
+
+        // Reopen from scratch (simulates app force-stop / restart)
+        let db2 = MeshDb::open(&dir).unwrap();
+        let all = db2.load_messages(None, 100).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].text, "hello nearby");
+        assert_eq!(all[1].text, "hi Liana");
+        assert!(all[1].is_me);
+        assert_eq!(all[2].text, "Gym moves to Mon/Thu");
+        assert!(!all[2].is_me);
+
+        let dm_only = db2.load_messages(Some(peer_ch), 100).unwrap();
+        assert_eq!(dm_only.len(), 2);
+        assert_eq!(dm_only[0].text, "hi Liana");
+        assert_eq!(dm_only[1].text, "Gym moves to Mon/Thu");
+
+        // Isolation: a second profile directory has zero messages from the first
+        let dir_b =
+            std::env::temp_dir().join(format!("aethermesh-chat-b-{}", rand::random::<u64>()));
+        let db_b = MeshDb::open(&dir_b).unwrap();
+        assert!(db_b.load_messages(None, 100).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

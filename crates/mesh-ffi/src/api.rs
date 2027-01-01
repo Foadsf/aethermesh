@@ -12,7 +12,9 @@ use mesh_core::profile::{
     set_active_profile as core_set_active_profile, ProfileSummary,
 };
 use mesh_core::quic_plane::{InboundQuicPacket, QuicPlane};
-use mesh_core::storage::{load_or_create_identity, MeshDb, PeerBook, MAX_OVERLAY_PEERS};
+use mesh_core::storage::{
+    load_or_create_identity, MeshDb, PeerBook, StoredChatMessage, MAX_OVERLAY_PEERS,
+};
 use mesh_core::wire::{
     fragment_for_ble, hex_decode_32, hex_encode, LinkKind, MeshInvite, NodeId, OverlayEndpoints,
     RadioCaps, WifiLinkMode, QUIC_PORT,
@@ -67,6 +69,18 @@ pub struct UiProfile {
     pub quic_port: Option<u16>,
     pub has_avatar: bool,
     pub avatar_hash: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiChatMessage {
+    pub id: i64,
+    pub channel: String,
+    pub from_alias: String,
+    pub sender_id_hex: Option<String>,
+    pub text: String,
+    pub link_tier: u8,
+    pub is_me: bool,
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -726,10 +740,73 @@ pub async fn start_mesh(
         }
     });
 
-    // 7. Forward MeshEngine events + radio commands to Flutter StreamSink.
+    // 7. Persist every incoming message to per-profile SQLite `mesh.db` independently of UI stream lifecycle.
+    spawn_message_persister(runtime.clone());
+
+    // 8. Forward MeshEngine events + radio commands to Flutter StreamSink.
     spawn_ui_forwarder(runtime, sink);
 
     Ok(())
+}
+
+fn normalize_channel_for_storage(from_id_hex: &str, channel: &str) -> String {
+    let ch = channel.trim();
+    let sender = from_id_hex.trim().to_ascii_lowercase();
+    if sender.is_empty() {
+        return if ch.is_empty() {
+            "nearby".to_string()
+        } else {
+            ch.to_string()
+        };
+    }
+    if ch == "dm"
+        || ch.eq_ignore_ascii_case(&sender)
+        || (ch.len() == 64 && ch.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return sender;
+    }
+    if ch.is_empty() {
+        "nearby".to_string()
+    } else {
+        ch.to_string()
+    }
+}
+
+fn spawn_message_persister(rt: Arc<MeshRuntime>) {
+    let mut eng_rx = rt.engine.subscribe();
+    let mut shutdown_rx = rt.shutdown_tx.subscribe();
+    let db = rt.db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                ev = eng_rx.recv() => {
+                    let Ok(ev) = ev else { continue };
+                    if let MeshEvent::MessageReceived {
+                        from,
+                        alias,
+                        channel,
+                        text,
+                        link_kind,
+                    } = ev
+                    {
+                        let from_hex = hex_encode(&from);
+                        let stored_channel = normalize_channel_for_storage(&from_hex, &channel);
+                        let _ = db.append_message(&StoredChatMessage {
+                            id: 0,
+                            channel: stored_channel,
+                            from_alias: alias,
+                            sender_id_hex: Some(from_hex),
+                            text,
+                            link_tier: link_kind.as_u8(),
+                            is_me: false,
+                            timestamp_ms: now_ms(),
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn spawn_ui_forwarder(rt: Arc<MeshRuntime>, sink: StreamSink<UiEvent>) {
@@ -987,7 +1064,23 @@ pub async fn ingest_ble_chunk(bytes: Vec<u8>) -> Result<()> {
 
 pub async fn send_broadcast(channel: String, text: String) -> Result<()> {
     if let Some(rt) = current_runtime().await {
-        rt.engine.send_text(None, channel, text).await?;
+        let my_id = hex_encode(&rt.engine.node_id().await);
+        let stored_channel = if channel.trim().is_empty() {
+            "nearby".to_string()
+        } else {
+            channel.trim().to_string()
+        };
+        let _ = rt.db.append_message(&StoredChatMessage {
+            id: 0,
+            channel: stored_channel.clone(),
+            from_alias: "You".into(),
+            sender_id_hex: Some(my_id),
+            text: text.clone(),
+            link_tier: 2,
+            is_me: true,
+            timestamp_ms: now_ms(),
+        });
+        rt.engine.send_text(None, stored_channel, text).await?;
     }
     Ok(())
 }
@@ -1005,6 +1098,25 @@ pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()
         .ensure_noise_session(peer_id, Duration::from_secs(3))
         .await?;
     let full_hex = hex_encode(&peer_id);
+    let my_id = hex_encode(&rt.engine.node_id().await);
+    let link_tier = rt
+        .engine
+        .peers()
+        .await
+        .into_iter()
+        .find(|p| p.node_id == peer_id)
+        .map(|p| p.link_kind.as_u8())
+        .unwrap_or(3);
+    let _ = rt.db.append_message(&StoredChatMessage {
+        id: 0,
+        channel: full_hex.clone(),
+        from_alias: "You".into(),
+        sender_id_hex: Some(my_id),
+        text: text.clone(),
+        link_tier,
+        is_me: true,
+        timestamp_ms: now_ms(),
+    });
     rt.engine
         .send_text(Some(peer_id), full_hex.clone(), text)
         .await?;
@@ -1015,6 +1127,52 @@ pub async fn send_direct_message(peer_id_hex: String, text: String) -> Result<()
         format!("Sent Noise-XX DM to {}..", &full_hex[..12]),
     );
     Ok(())
+}
+
+/// Loads persisted chat messages from `<data_dir>/mesh.db` (chronological order, oldest first).
+/// Reads directly via SQLite WAL so history is immediately available even before the mesh runtime finishes booting.
+pub async fn get_chat_history(
+    data_dir: String,
+    channel: Option<String>,
+    limit: u32,
+) -> Result<Vec<UiChatMessage>> {
+    let db = if let Some(rt) = current_runtime().await {
+        if rt.data_dir == Path::new(&data_dir) {
+            rt.db.clone()
+        } else {
+            MeshDb::open(Path::new(&data_dir))?
+        }
+    } else {
+        MeshDb::open(Path::new(&data_dir))?
+    };
+    let rows = db.load_messages(channel.as_deref(), limit.clamp(1, 5000) as usize)?;
+    Ok(rows
+        .into_iter()
+        .map(|m| UiChatMessage {
+            id: m.id,
+            channel: m.channel,
+            from_alias: m.from_alias,
+            sender_id_hex: m.sender_id_hex,
+            text: m.text,
+            link_tier: m.link_tier,
+            is_me: m.is_me,
+            timestamp_ms: m.timestamp_ms as i64,
+        })
+        .collect())
+}
+
+/// Clears persisted chat messages from `<data_dir>/mesh.db` (one channel or all channels).
+pub async fn clear_chat_history(data_dir: String, channel: Option<String>) -> Result<()> {
+    let db = if let Some(rt) = current_runtime().await {
+        if rt.data_dir == Path::new(&data_dir) {
+            rt.db.clone()
+        } else {
+            MeshDb::open(Path::new(&data_dir))?
+        }
+    } else {
+        MeshDb::open(Path::new(&data_dir))?
+    };
+    db.clear_messages(channel.as_deref())
 }
 
 /// Updates this node's advertised alias at runtime and broadcasts an immediate beacon.

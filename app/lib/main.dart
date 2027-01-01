@@ -347,6 +347,7 @@ class _MeshShellState extends State<MeshShell>
   final _scrollController = ScrollController();
   final _messages = <_ChatItem>[];
   final _peers = <String, UiPeer>{};
+  final _savedPeerAliases = <String, String>{};
   final _unreadCounts = <String, int>{};
   final _avatarCache = <String, MemoryImage>{};
   final _peerAvatarHashes = <String, String>{};
@@ -821,6 +822,9 @@ class _MeshShellState extends State<MeshShell>
     } else {
       _myAlias = alias;
     }
+    // Immediately hydrate persisted chat history from per-profile SQLite `mesh.db`
+    // before network overlays finish bootstrapping so history never disappears on restart.
+    await _loadChatHistory(profileDataDir);
     _addLog(
       'INFO',
       'core',
@@ -847,6 +851,7 @@ class _MeshShellState extends State<MeshShell>
           final avHash = field0.avatarHash;
           setState(() {
             _peers[field0.idHex] = field0;
+            _savedPeerAliases[field0.idHex] = field0.alias;
             if (avHash != null && avHash.isNotEmpty) {
               _peerAvatarHashes[field0.idHex] = avHash;
             } else {
@@ -903,6 +908,9 @@ class _MeshShellState extends State<MeshShell>
           final viewingThread =
               activeChannel == routedChannel && (isDesktop || _mobileTab == 0);
           setState(() {
+            if (isDirect && fromAlias.isNotEmpty) {
+              _savedPeerAliases[routedChannel] = fromAlias;
+            }
             _messages.add(
               _ChatItem(
                 from: fromAlias,
@@ -935,6 +943,7 @@ class _MeshShellState extends State<MeshShell>
                       _unreadCounts.remove(fromIdHex);
                       if (!isDesktop) _mobileTab = 0;
                     });
+                    _saveLastChannel(fromIdHex);
                     _scrollToBottom();
                   },
                 ),
@@ -1028,6 +1037,100 @@ class _MeshShellState extends State<MeshShell>
     });
     unawaited(_refreshOwnNodeId());
     unawaited(_refreshOwnAvatar());
+  }
+
+  Future<void> _loadChatHistory(String profileDataDir) async {
+    if (!widget.autoBoot) return;
+    try {
+      final saved = await getChatHistory(
+        dataDir: profileDataDir,
+        limit: 1000,
+      );
+      String? restoredChannel;
+      try {
+        final f = File('$profileDataDir${Platform.pathSeparator}last_channel.txt');
+        if (f.existsSync()) {
+          final v = f.readAsStringSync().trim();
+          if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(v)) {
+            restoredChannel = v.toLowerCase();
+          }
+        }
+      } catch (_) {}
+
+      final loadedItems = <_ChatItem>[];
+      final discoveredAliases = <String, String>{};
+      final dmPeerIds = <String>{};
+      for (final m in saved) {
+        final tsMs = m.timestampMs.toInt();
+        final at = tsMs > 0
+            ? DateTime.fromMillisecondsSinceEpoch(tsMs)
+            : DateTime.now();
+        final ch = m.channel;
+        if (!m.isMe && ch != 'nearby' && m.fromAlias.isNotEmpty) {
+          discoveredAliases[ch] = m.fromAlias;
+        }
+        if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(ch)) {
+          dmPeerIds.add(ch.toLowerCase());
+        }
+        loadedItems.add(
+          _ChatItem(
+            from: m.isMe ? 'You' : m.fromAlias,
+            senderIdHex: m.senderIdHex,
+            channel: ch,
+            text: m.text,
+            linkTier: m.linkTier,
+            at: at,
+            isMe: m.isMe,
+          ),
+        );
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _savedPeerAliases.addAll(discoveredAliases);
+        // Preserve any live messages that arrived while SQLite load was in flight
+        final existingLive = List<_ChatItem>.from(_messages);
+        _messages
+          ..clear()
+          ..addAll(loadedItems);
+        for (final live in existingLive) {
+          final dup = _messages.any(
+            (h) =>
+                h.channel == live.channel &&
+                h.isMe == live.isMe &&
+                h.text == live.text &&
+                (h.at.difference(live.at).inSeconds).abs() <= 5,
+          );
+          if (!dup) _messages.add(live);
+        }
+        if (_activePeerId == null && restoredChannel != null) {
+          _activePeerId = restoredChannel;
+        }
+      });
+      _addLog(
+        'INFO',
+        'storage',
+        'Loaded ${loadedItems.length} persisted chat messages from mesh.db',
+      );
+      if (loadedItems.isNotEmpty) {
+        _scrollToBottom();
+      }
+      // Pre-warm cached avatars from SQLite for offline history threads
+      for (final peerId in dmPeerIds) {
+        unawaited(_fetchPeerAvatar(peerId, ''));
+      }
+    } catch (e) {
+      _addLog('WARN', 'storage', 'Failed to load chat history: $e');
+    }
+  }
+
+  void _saveLastChannel(String? peerIdHex) {
+    final dir = _dataDir;
+    if (!widget.autoBoot || dir == null || dir.isEmpty) return;
+    try {
+      final f = File('$dir${Platform.pathSeparator}last_channel.txt');
+      f.writeAsStringSync(peerIdHex ?? 'nearby');
+    } catch (_) {}
   }
 
   Future<void> _refreshOwnNodeId() async {
@@ -1136,6 +1239,7 @@ class _MeshShellState extends State<MeshShell>
       if (mounted) {
         setState(() {
           _peers.clear();
+          _savedPeerAliases.clear();
           _peerAvatarHashes.clear();
           _messages.clear();
           _unreadCounts.clear();
@@ -2623,7 +2727,9 @@ class _MeshShellState extends State<MeshShell>
           children: [
             if (_activePeerId != null)
               _PeerAvatar(
-                label: _peers[_activePeerId]?.alias ?? 'Peer',
+                label: _peers[_activePeerId]?.alias ??
+                    _savedPeerAliases[_activePeerId] ??
+                    'Peer',
                 seed: _activePeerId!,
                 image: _imageForPeer(_activePeerId),
                 radius: 18,
@@ -2641,7 +2747,9 @@ class _MeshShellState extends State<MeshShell>
                   Text(
                     _activePeerId == null
                         ? 'Nearby Mesh'
-                        : (_peers[_activePeerId]?.alias ?? 'Peer'),
+                        : (_peers[_activePeerId]?.alias ??
+                            _savedPeerAliases[_activePeerId] ??
+                            'Peer'),
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 17,
@@ -2943,6 +3051,8 @@ class _MeshShellState extends State<MeshShell>
               _unreadCounts.remove('nearby');
               if (!isDesktop) _mobileTab = 0;
             });
+            _saveLastChannel(null);
+            _scrollToBottom();
           },
         ),
         const SizedBox(height: 12),
@@ -3055,8 +3165,69 @@ class _MeshShellState extends State<MeshShell>
             padding: const EdgeInsets.only(bottom: 10),
             child: _buildPeerTile(peer, isDesktop),
           ),
+        ..._buildOfflineHistoryPeerTiles(isDesktop),
       ],
     );
+  }
+
+  List<Widget> _buildOfflineHistoryPeerTiles(bool isDesktop) {
+    final offlineIds = <String>{};
+    for (final m in _messages) {
+      if (RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(m.channel) &&
+          !_peers.containsKey(m.channel)) {
+        offlineIds.add(m.channel);
+      }
+    }
+    if (offlineIds.isEmpty) return const [];
+    final widgets = <Widget>[
+      const SizedBox(height: 8),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+        child: Text(
+          'SAVED CHATS (${offlineIds.length})',
+          style: const TextStyle(
+            fontSize: 11,
+            letterSpacing: 1.1,
+            fontWeight: FontWeight.w600,
+            color: AetherPalette.textMuted,
+          ),
+        ),
+      ),
+    ];
+    for (final idHex in offlineIds) {
+      final alias = _savedPeerAliases[idHex] ?? 'Peer ${idHex.substring(0, 8)}';
+      widgets.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: _PeerCard(
+            title: alias,
+            subtitle: 'Saved history · Reconnecting...',
+            accent: AetherPalette.textMuted,
+            selected: _activePeerId == idHex,
+            leadingIcon: Icons.history_rounded,
+            leadingWidget: _PeerAvatar(
+              label: alias,
+              seed: idHex,
+              image: _imageForPeer(idHex),
+              radius: 20,
+              badgeColor: AetherPalette.textMuted,
+            ),
+            unreadCount: _unreadCounts[idHex] ?? 0,
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() {
+                _activePeerId = idHex;
+                _unreadCounts.remove(idHex);
+                if (!isDesktop) _mobileTab = 0;
+              });
+              _saveLastChannel(idHex);
+              _scrollToBottom();
+            },
+          ),
+        ),
+      );
+    }
+    return widgets;
   }
 
   Widget _buildPeerTile(UiPeer peer, bool isDesktop) {
@@ -3097,6 +3268,8 @@ class _MeshShellState extends State<MeshShell>
           _unreadCounts.remove(peer.idHex);
           if (!isDesktop) _mobileTab = 0;
         });
+        _saveLastChannel(peer.idHex);
+        _scrollToBottom();
       },
     );
   }
