@@ -317,7 +317,8 @@ fn build_server_config() -> Result<ServerConfig> {
     let cert_der = CertificateDer::from(cert.cert);
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
 
-    let mut server_crypto = rustls::ServerConfig::builder()
+    let mut server_crypto = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)?;
     server_crypto.alpn_protocols = vec![b"aethermesh/1".to_vec()];
@@ -329,10 +330,16 @@ fn build_server_config() -> Result<ServerConfig> {
     Ok(cfg)
 }
 
+/// Explicit provider: never depends on a process-wide default being installed first.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn build_client_config() -> Result<ClientConfig> {
     // Peer authentication happens inside Layer 1 (Ed25519 + Noise XX);
     // TLS here secures the link layer without requiring an internet CA.
-    let mut client_crypto = rustls::ClientConfig::builder()
+    let mut client_crypto = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(P2pSelfSignedVerifier))
         .with_no_client_auth();
