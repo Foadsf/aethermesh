@@ -267,7 +267,7 @@ impl TransportBackend for CliTransport {
     }
 
     async fn known_overlay_peers(&self, limit: usize) -> Vec<(NodeId, OverlayEndpoints)> {
-        self.peer_book.lock().await.sample_overlay_peers(limit)
+        self.peer_book.lock().await.peers_to_share(limit, now_ms())
     }
 
     async fn start_wifi_host(&self, _mode: WifiLinkMode) -> Result<(String, String, String)> {
@@ -583,91 +583,95 @@ impl CliNode {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    ev = eng_rx.recv() => {
-                        let Ok(ev) = ev else { continue };
-                        let mapped = match ev {
-                            MeshEvent::PeerUpdated(p) => {
-                                info!(
-                                    peer_id = %&hex_encode(&p.node_id)[..12],
-                                    alias = %p.alias,
-                                    link_tier = p.link_kind.as_u8(),
-                                    "Peer updated"
-                                );
-                                CliEvent::PeerUpdated {
-                                    id: hex_encode(&p.node_id),
-                                    alias: p.alias,
-                                    link_tier: p.link_kind.as_u8(),
-                                    onion_address: p.overlay.onion_v3,
-                                    garlic_destination: p.overlay.i2p_dest,
-                                    has_avatar: p.avatar_hash.is_some(),
-                                    avatar_hash: p.avatar_hash,
-                                }
-                            }
-                            MeshEvent::PeerAvatarUpdated {
-                                node_id,
-                                avatar_hash,
-                                mime_type,
-                            } => {
-                                info!(
-                                    peer_id = %&hex_encode(&node_id)[..12],
-                                    avatar_hash = %&avatar_hash[..avatar_hash.len().min(12)],
-                                    mime = %mime_type,
-                                    "Peer avatar synced"
-                                );
-                                CliEvent::PeerAvatarUpdated {
-                                    id: hex_encode(&node_id),
-                                    avatar_hash,
-                                    mime_type,
-                                }
-                            }
-                            MeshEvent::PeerLost(id) => {
-                                info!(peer_id = %&hex_encode(&id)[..12], "Peer lost");
-                                CliEvent::PeerLost { id: hex_encode(&id) }
-                            }
-                            MeshEvent::MessageReceived { from, alias, channel, text, link_kind } => {
-                                info!(
-                                    from = %alias,
-                                    channel = %channel,
-                                    link_tier = link_kind.as_u8(),
-                                    bytes = text.len(),
-                                    "Message received"
-                                );
-                                CliEvent::Message {
-                                    from_id: hex_encode(&from),
-                                    from_alias: alias,
-                                    channel,
-                                    text,
-                                    link_tier: link_kind.as_u8(),
-                                    timestamp_ms: now_ms(),
-                                }
-                            }
-                            MeshEvent::OverlayPeerDiscovered { node_id, alias, endpoints } => {
-                                let mut book = book_persist.lock().await;
-                                book.upsert(node_id, alias, endpoints, now_ms());
-                                let _ = book.save();
-                                continue;
-                            }
-                            MeshEvent::StatusChanged {
-                                nearby_peers,
-                                lan_links,
-                                wifi_p2p_links,
-                                tor_links,
-                                i2p_links,
-                                queued_bundles,
-                            } => CliEvent::Status {
-                                peers: nearby_peers,
-                                lan_links,
-                                direct_wifi_links: wifi_p2p_links,
-                                tor_links,
-                                garlic_links: i2p_links,
-                                queued: queued_bundles,
-                            },
-                            _ => continue,
-                        };
-                        let _ = ev_tx.send(mapped);
-                    }
+                                    _ = shutdown_rx.changed() => break,
+                                    ev = eng_rx.recv() => {
+                                        let Ok(ev) = ev else { continue };
+                                        let mapped = match ev {
+                                            MeshEvent::PeerUpdated(p) => {
+                                                info!(
+                                                    peer_id = %&hex_encode(&p.node_id)[..12],
+                                                    alias = %p.alias,
+                                                    link_tier = p.link_kind.as_u8(),
+                                                    "Peer updated"
+                                                );
+                                                CliEvent::PeerUpdated {
+                                                    id: hex_encode(&p.node_id),
+                                                    alias: p.alias,
+                                                    link_tier: p.link_kind.as_u8(),
+                                                    onion_address: p.overlay.onion_v3,
+                                                    garlic_destination: p.overlay.i2p_dest,
+                                                    has_avatar: p.avatar_hash.is_some(),
+                                                    avatar_hash: p.avatar_hash,
+                                                }
+                                            }
+                                            MeshEvent::PeerAvatarUpdated {
+                                                node_id,
+                                                avatar_hash,
+                                                mime_type,
+                                            } => {
+                                                info!(
+                                                    peer_id = %&hex_encode(&node_id)[..12],
+                                                    avatar_hash = %&avatar_hash[..avatar_hash.len().min(12)],
+                                                    mime = %mime_type,
+                                                    "Peer avatar synced"
+                                                );
+                                                CliEvent::PeerAvatarUpdated {
+                                                    id: hex_encode(&node_id),
+                                                    avatar_hash,
+                                                    mime_type,
+                                                }
+                                            }
+                                            MeshEvent::PeerLost(id) => {
+                                                info!(peer_id = %&hex_encode(&id)[..12], "Peer lost");
+                                                CliEvent::PeerLost { id: hex_encode(&id) }
+                                            }
+                                            MeshEvent::MessageReceived { from, alias, channel, text, link_kind } => {
+                                                info!(
+                                                    from = %alias,
+                                                    channel = %channel,
+                                                    link_tier = link_kind.as_u8(),
+                                                    bytes = text.len(),
+                                                    "Message received"
+                                                );
+                                                CliEvent::Message {
+                                                    from_id: hex_encode(&from),
+                                                    from_alias: alias,
+                                                    channel,
+                                                    text,
+                                                    link_tier: link_kind.as_u8(),
+                                                    timestamp_ms: now_ms(),
+                                                }
+                                            }
+                                            MeshEvent::OverlayPeerDiscovered { node_id, alias, endpoints, direct } => {
+                                                let mut book = book_persist.lock().await;
+                                                if direct {
+                book.upsert(node_id, alias, endpoints, now_ms());
+                } else {
+                book.upsert_hearsay(node_id, alias, endpoints);
                 }
+                                                let _ = book.save();
+                                                continue;
+                                            }
+                                            MeshEvent::StatusChanged {
+                                                nearby_peers,
+                                                lan_links,
+                                                wifi_p2p_links,
+                                                tor_links,
+                                                i2p_links,
+                                                queued_bundles,
+                                            } => CliEvent::Status {
+                                                peers: nearby_peers,
+                                                lan_links,
+                                                direct_wifi_links: wifi_p2p_links,
+                                                tor_links,
+                                                garlic_links: i2p_links,
+                                                queued: queued_bundles,
+                                            },
+                                            _ => continue,
+                                        };
+                                        let _ = ev_tx.send(mapped);
+                                    }
+                                }
             }
         });
 

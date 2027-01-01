@@ -15,7 +15,13 @@ use tor_hsservice::{handle_rend_requests, RunningOnionService};
 
 const TOR_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 const TOR_DIAL_COOLDOWN: Duration = Duration::from_secs(60);
+const TOR_DIAL_COOLDOWN_MAX: Duration = Duration::from_secs(600);
 const TOR_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pause after the n-th failed dial in a row: 1, 2, 4, 8, then 10 minutes.
+fn dial_cooldown(failures: u32) -> Duration {
+    (TOR_DIAL_COOLDOWN * (1 << failures.saturating_sub(1).min(4))).min(TOR_DIAL_COOLDOWN_MAX)
+}
 
 /// Embedded pure-Rust Tor v3 Onion Service & client powered by Arti (`arti-client` + `tor-hsservice`).
 pub struct TorOverlay {
@@ -23,7 +29,8 @@ pub struct TorOverlay {
     _service: Arc<RunningOnionService>,
     onion_address: String,
     streams: Arc<RwLock<HashMap<NodeId, Arc<Mutex<DataWriter>>>>>,
-    dial_cooldowns: Mutex<HashMap<NodeId, Instant>>,
+    /// Per peer: no dial before this moment, and how many failed in a row.
+    dial_cooldowns: Mutex<HashMap<NodeId, (Instant, u32)>>,
     inbound_tx: mpsc::Sender<InboundOverlayPacket>,
 }
 
@@ -130,10 +137,13 @@ impl TorOverlay {
         {
             let mut cds = self.dial_cooldowns.lock().await;
             let now = Instant::now();
-            if cds.get(&peer).is_some_and(|&until| now < until) {
+            let (until, failures) = cds.get(&peer).copied().unwrap_or((now, 0));
+            if now < until {
                 return Ok(());
             }
-            cds.insert(peer, now + TOR_DIAL_COOLDOWN);
+            // Counted as failed until it succeeds, which removes the entry.
+            let failures = failures.saturating_add(1);
+            cds.insert(peer, (now + dial_cooldown(failures), failures));
         }
         let target = (onion_host, OVERLAY_VIRTUAL_PORT);
         let stream = match tokio::time::timeout(TOR_DIAL_TIMEOUT, self.client.connect(target)).await
@@ -233,5 +243,16 @@ impl TorOverlay {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dial_cooldown_grows_and_is_capped() {
+        let minutes: Vec<u64> = (1..=7).map(|n| dial_cooldown(n).as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 10, 10, 10]);
     }
 }

@@ -34,6 +34,8 @@ const LOCAL_PEER_TTL_MS: u64 = 90_000;
 const LOCAL_LINK_HOLD_MS: u64 = 15_000;
 /// Tor/I2P links have much higher and burstier latency, so their peers get a longer grace period.
 const OVERLAY_PEER_TTL_MS: u64 = 180_000;
+/// A peer silent on local links for this long (six beacons) may be dialed over Tor/I2P.
+const OVERLAY_DIAL_AFTER_MS: u64 = 30_000;
 /// How often a periodic tick also announces over Tor/I2P and repeats the avatar hash. Local beacons
 /// stay at every tick; overlay ones cost a circuit write per peer, and six still fit in the TTL.
 const OVERLAY_BEACON_INTERVAL: Duration = Duration::from_secs(30);
@@ -101,6 +103,8 @@ pub enum MeshEvent {
         node_id: NodeId,
         alias: String,
         endpoints: OverlayEndpoints,
+        /// False if another peer told us about this one.
+        direct: bool,
     },
     StatusChanged {
         nearby_peers: usize,
@@ -756,8 +760,22 @@ impl MeshEngine {
                             node_id: env.sender,
                             alias: alias.clone(),
                             endpoints: sanitized_sender,
+                            direct: true,
                         });
                     }
+                    // A Tor circuit to a peer on the same network is pure cost: dial it once its
+                    // local link has been quiet for a while.
+                    let on_local_link: HashSet<NodeId> = {
+                        let st = self.state.lock().await;
+                        let now = now_ms();
+                        st.peers
+                            .values()
+                            .filter(|p| {
+                                now.saturating_sub(p.last_local_ms) <= OVERLAY_DIAL_AFTER_MS
+                            })
+                            .map(|p| p.node_id)
+                            .collect()
+                    };
                     for (pex_id, pex_ep) in known_overlay_peers.iter().take(MAX_OVERLAY_PEERS) {
                         let sanitized = pex_ep.sanitized_for_anonymous_egress();
                         if *pex_id != my_id && !sanitized.is_empty() {
@@ -765,7 +783,11 @@ impl MeshEngine {
                                 node_id: *pex_id,
                                 alias: hex_short(pex_id),
                                 endpoints: sanitized.clone(),
+                                direct: false,
                             });
+                            if on_local_link.contains(pex_id) {
+                                continue;
+                            }
                             let transport = self.transport.clone();
                             let target_id = *pex_id;
                             tokio::spawn(async move {
@@ -1614,6 +1636,7 @@ mod tests {
         quic_out: StdMutex<Vec<Vec<u8>>>,
         overlay_out: StdMutex<Vec<Vec<u8>>>,
         forgotten: StdMutex<Vec<NodeId>>,
+        overlay_dials: StdMutex<Vec<NodeId>>,
         local_overlay: OverlayEndpoints,
     }
 
@@ -1624,6 +1647,7 @@ mod tests {
                 quic_out: StdMutex::new(Vec::new()),
                 overlay_out: StdMutex::new(Vec::new()),
                 forgotten: StdMutex::new(Vec::new()),
+                overlay_dials: StdMutex::new(Vec::new()),
                 local_overlay,
             })
         }
@@ -1666,9 +1690,10 @@ mod tests {
         }
         async fn connect_overlay_peer(
             &self,
-            _peer: NodeId,
+            peer: NodeId,
             _endpoints: OverlayEndpoints,
         ) -> Result<()> {
+            self.overlay_dials.lock().unwrap().push(peer);
             Ok(())
         }
         async fn local_overlay_endpoints(&self) -> OverlayEndpoints {
@@ -1931,6 +1956,51 @@ mod tests {
         let beacon = tb.drain_ble().remove(0);
         a.ingest_envelope(&beacon, link).await.unwrap();
         (a, ta, b_id, a_rx)
+    }
+
+    #[tokio::test]
+    async fn peers_on_a_local_link_are_not_dialed_over_the_overlay() {
+        let (a, a_sim, b_id, _rx) = engine_pair_with_beacon(LinkKind::LanWifi).await;
+        let away = [7u8; 32];
+        let onion = |s: &str| OverlayEndpoints {
+            onion_v3: Some(format!("{s}.onion")),
+            ..Default::default()
+        };
+        let carol = MeshEngine::new(
+            "carol".into(),
+            default_caps(),
+            Arc::new(NodeIdentity::generate().unwrap()),
+            SimTransport::new(OverlayEndpoints::default()),
+        );
+        let gossip = || async {
+            let payload = Payload::Beacon {
+                alias: "carol".into(),
+                caps: default_caps(),
+                known_bundles: vec![],
+                lan_addrs: vec![],
+                known_lan_peers: vec![],
+                overlay: OverlayEndpoints::default(),
+                known_overlay_peers: vec![(b_id, onion("bob")), (away, onion("away"))],
+            };
+            let raw = carol.encode_signed(None, payload, 1, false).await.unwrap();
+            a.ingest_envelope(&raw, LinkKind::LanWifi).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut dials = std::mem::take(&mut *a_sim.overlay_dials.lock().unwrap());
+            dials.sort();
+            dials
+        };
+        assert_eq!(gossip().await, vec![away]);
+
+        a.state
+            .lock()
+            .await
+            .peers
+            .get_mut(&b_id)
+            .unwrap()
+            .last_local_ms -= OVERLAY_DIAL_AFTER_MS + 1;
+        let mut both = vec![b_id, away];
+        both.sort();
+        assert_eq!(gossip().await, both, "bob went quiet on the LAN");
     }
 
     #[tokio::test]

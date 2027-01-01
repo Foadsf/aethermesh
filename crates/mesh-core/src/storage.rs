@@ -80,8 +80,13 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<NodeIdentity> {
 pub struct StoredPeer {
     pub alias: String,
     pub endpoints: OverlayEndpoints,
+    /// When the peer itself was last heard from; 0 if known only through other peers.
     pub last_seen_ms: u64,
 }
+
+/// Only peers heard from directly within this time are passed on to others. Without a limit, nodes
+/// kept handing each other the addresses of devices that no longer exist.
+const SHARE_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60_000;
 
 /// Persistent overlay PEX peer book stored at `<data_dir>/peers.json`.
 #[derive(Debug, Clone)]
@@ -121,6 +126,18 @@ impl PeerBook {
         })
     }
 
+    /// Records a peer another node told us about. What the peer said about itself wins: only its
+    /// addresses are updated, never its name or `last_seen_ms`.
+    pub fn upsert_hearsay(&mut self, node_id: NodeId, alias: String, endpoints: OverlayEndpoints) {
+        let (alias, last_seen_ms) = match self.peers.get(&node_id) {
+            Some(known) if known.endpoints == endpoints.sanitized_for_anonymous_egress() => return,
+            Some(known) => (known.alias.clone(), known.last_seen_ms),
+            None => (alias, 0),
+        };
+        self.upsert(node_id, alias, endpoints, last_seen_ms);
+    }
+
+    /// Records what a peer said about itself (its beacon or its invite).
     pub fn upsert(
         &mut self,
         node_id: NodeId,
@@ -172,6 +189,15 @@ impl PeerBook {
         atomic_write(&self.path, &json)?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Like `sample_overlay_peers`, limited to peers this node can vouch for.
+    pub fn peers_to_share(&self, limit: usize, now_ms: u64) -> Vec<(NodeId, OverlayEndpoints)> {
+        let mut recent = self.clone();
+        recent
+            .peers
+            .retain(|_, p| now_ms.saturating_sub(p.last_seen_ms) <= SHARE_MAX_AGE_MS);
+        recent.sample_overlay_peers(limit)
     }
 
     /// Samples up to `limit` overlay peers randomly for organic k-regular mesh growth.
@@ -591,6 +617,32 @@ mod tests {
         );
         book.save().unwrap();
         assert!(file.exists(), "last_seen is refreshed once an hour");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hearsay_never_overrides_the_peer_and_is_not_passed_on() {
+        let dir = std::env::temp_dir().join(format!("aethermesh-test-{}", rand::random::<u64>()));
+        let mut book = PeerBook::load(&dir).unwrap();
+        let onion = |s: &str| OverlayEndpoints {
+            onion_v3: Some(format!("{s}.onion")),
+            ..Default::default()
+        };
+        let now = 10 * SHARE_MAX_AGE_MS;
+        book.upsert([1; 32], "Bob".into(), onion("bob"), now);
+        book.save().unwrap();
+        book.upsert_hearsay([1; 32], "node-0101".into(), onion("bob"));
+        assert!(!book.dirty, "nothing new, nothing to write");
+        assert_eq!(book.peers[&[1; 32]].alias, "Bob");
+
+        book.upsert_hearsay([2; 32], "node-0202".into(), onion("carol"));
+        assert_eq!(book.sample_overlay_peers(9).len(), 2, "both can be dialed");
+        let shared = book.peers_to_share(9, now);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].0, [1; 32]);
+        assert!(book
+            .peers_to_share(9, now + SHARE_MAX_AGE_MS + 1)
+            .is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 
