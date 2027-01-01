@@ -28,6 +28,10 @@ const DTN_BUNDLE_TTL_MS: u64 = 5 * 60_000;
 /// Beacons are broadcast every 5 s. A peer reachable over a local transport (BLE, LAN, P2P Wi-Fi)
 /// that has been silent for this long is considered gone and is evicted from the peer table.
 const LOCAL_PEER_TTL_MS: u64 = 90_000;
+/// A peer heard locally within this window (3 beacons) stays classified as local even though
+/// its Tor/I2P beacons keep arriving too; otherwise the link kind flips on every beacon and
+/// each flip costs an event, a log line and a UI rebuild on every node.
+const LOCAL_LINK_HOLD_MS: u64 = 15_000;
 /// Tor/I2P links have much higher and burstier latency, so their peers get a longer grace period.
 const OVERLAY_PEER_TTL_MS: u64 = 180_000;
 
@@ -57,6 +61,8 @@ pub struct PeerView {
     pub overlay: OverlayEndpoints,
     pub avatar_hash: Option<String>,
     pub last_seen_ms: u64,
+    /// Last beacon received over a local link (BLE / P2P Wi-Fi / LAN); 0 if never.
+    pub last_local_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -585,13 +591,26 @@ impl MeshEngine {
                 ) = {
                     let mut st = self.state.lock().await;
                     let my_id = st.crypto.identity.node_id();
+                    let now = now_ms();
                     let prev = st.peers.get(&env.sender);
                     // Keep the highest-priority local link if already known, otherwise update.
                     let merged_link = match prev {
                         Some(p) if p.link_kind.is_local() && via_link.is_local() => {
                             p.link_kind.max(via_link)
                         }
+                        Some(p)
+                            if p.link_kind.is_local()
+                                && via_link.is_anonymous_overlay()
+                                && now.saturating_sub(p.last_local_ms) <= LOCAL_LINK_HOLD_MS =>
+                        {
+                            p.link_kind
+                        }
                         _ => via_link,
+                    };
+                    let last_local_ms = if via_link.is_local() {
+                        now
+                    } else {
+                        prev.map_or(0, |p| p.last_local_ms)
                     };
                     // Preserve known Tor/I2P overlay endpoints if a periodic LAN beacon omits them.
                     let merged_overlay = match prev {
@@ -639,7 +658,8 @@ impl MeshEngine {
                         link_kind: merged_link,
                         overlay: merged_overlay,
                         avatar_hash: prev_avatar_hash,
-                        last_seen_ms: now_ms(),
+                        last_seen_ms: now,
+                        last_local_ms,
                     };
                     st.peers.insert(env.sender, view.clone());
 
@@ -1880,6 +1900,58 @@ mod tests {
         let beacon = tb.drain_ble().remove(0);
         a.ingest_envelope(&beacon, link).await.unwrap();
         (a, ta, b_id, a_rx)
+    }
+
+    #[tokio::test]
+    async fn overlay_beacons_do_not_flap_a_live_local_link() {
+        let (a, _ta, b_id, mut a_rx) = engine_pair_with_beacon(LinkKind::LanWifi).await;
+        while a_rx.try_recv().is_ok() {}
+        let beacon_from_b = |ts: u64| {
+            let mut peer = a.state.try_lock().unwrap();
+            peer.peers.get_mut(&b_id).unwrap().last_local_ms = ts;
+        };
+        let kind = || a.state.try_lock().unwrap().peers[&b_id].link_kind;
+        let env = |id: u8| MeshEnvelope {
+            id: [id; 16],
+            sender: b_id,
+            recipient: None,
+            ttl: 1,
+            timestamp_ms: now_ms(),
+            payload: Payload::Beacon {
+                alias: "bob".into(),
+                caps: default_caps(),
+                known_bundles: Vec::new(),
+                lan_addrs: Vec::new(),
+                known_lan_peers: Vec::new(),
+                overlay: OverlayEndpoints::default(),
+                known_overlay_peers: Vec::new(),
+            },
+            signature: Vec::new(),
+        };
+
+        // Tor beacons interleaved with a live LAN link: still LAN, and nobody is notified.
+        a.handle_local_payload(&env(1), LinkKind::TorOnion)
+            .await
+            .unwrap();
+        assert_eq!(kind(), LinkKind::LanWifi);
+        assert!(a_rx.try_recv().is_err());
+
+        // LAN silent for longer than the hold window: the next Tor beacon demotes the link once.
+        beacon_from_b(now_ms() - LOCAL_LINK_HOLD_MS - 1_000);
+        a.handle_local_payload(&env(2), LinkKind::TorOnion)
+            .await
+            .unwrap();
+        assert_eq!(kind(), LinkKind::TorOnion);
+        assert!(matches!(
+            a_rx.try_recv().unwrap(),
+            MeshEvent::PeerUpdated(_)
+        ));
+
+        // LAN comes back: promoted immediately.
+        a.handle_local_payload(&env(3), LinkKind::LanWifi)
+            .await
+            .unwrap();
+        assert_eq!(kind(), LinkKind::LanWifi);
     }
 
     #[tokio::test]
